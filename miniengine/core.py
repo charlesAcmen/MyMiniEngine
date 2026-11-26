@@ -43,6 +43,7 @@ class RequestStatus(Enum):
     RUNNING = auto()  # Actively being prefilled or decoded
     FINISHED = auto()  # Generation complete
     FAILED = auto()  # Terminal engine or scheduler failure
+    CANCELLED = auto()  # Client disconnected before generation completed
 
 
 @dataclass
