@@ -375,6 +375,84 @@ class PagedSchedulerTest(unittest.TestCase):
         self.assertEqual(scheduler.total_retracted, 1)
         self.assertEqual(engine.kv_pool.num_free, 11)
 
+        streamed = []
+        terminals = 0
+        while not b.token_queue.empty():
+            output = b.token_queue.get_nowait()
+            if output.finished:
+                terminals += 1
+            else:
+                streamed.append(output.token_id)
+        self.assertEqual(streamed, [20, 21, 22])
+        self.assertEqual(terminals, 1)
+
+    def test_repeated_retraction_appends_only_new_output_to_replay_input(self) -> None:
+        engine = FakePagedEngine(
+            prefill_tokens={},
+            decode_tokens={},
+        )
+        request = Request(
+            request_id="repeated",
+            input_ids=[1, 2],
+            output_ids=[10, 11],
+        )
+
+        engine.prepare_retracted_request(request)
+        self.assertEqual(request.input_ids, [1, 2, 10, 11])
+        self.assertEqual(request.recomputed_output_tokens, 2)
+
+        request.output_ids.extend([12, 13])
+        engine.prepare_retracted_request(request)
+
+        self.assertEqual(request.input_ids, [1, 2, 10, 11, 12, 13])
+        self.assertEqual(request.recomputed_output_tokens, 4)
+        self.assertEqual(request.retraction_count, 2)
+        self.assertEqual(request.num_prompt_tokens, 2)
+
+    def test_retraction_prepare_failure_does_not_move_scheduler_queues(self) -> None:
+        engine = FakePagedEngine(
+            prefill_tokens={},
+            decode_tokens={},
+        )
+        scheduler = Scheduler(
+            engine,
+            SchedulerConfig(max_running=2, retraction_enabled=True),
+        )
+        older = Request(
+            request_id="older",
+            input_ids=[1],
+            output_ids=[10],
+            max_new_tokens=2,
+            status=RequestStatus.RUNNING,
+        )
+        victim = Request(
+            request_id="victim",
+            input_ids=[2],
+            output_ids=[20],
+            max_new_tokens=8,
+            status=RequestStatus.RUNNING,
+            arrival_time=older.arrival_time + 1.0,
+        )
+        scheduler.decode_ready = [older, victim]
+
+        with (
+            patch.object(
+                engine,
+                "prepare_retracted_request",
+                side_effect=RuntimeError("retraction prepare failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "retraction prepare failed"),
+        ):
+            scheduler._retract_decode_victim(
+                scheduler.decode_ready,
+                KVPoolExhaustedError("KV pool exhausted: test"),
+            )
+
+        self.assertEqual(scheduler.decode_ready, [older, victim])
+        self.assertEqual(list(scheduler.waiting), [])
+        self.assertEqual(victim.status, RequestStatus.RUNNING)
+        self.assertEqual(scheduler.total_retracted, 0)
+
     def test_lone_request_exhaustion_fails_and_waiting_request_continues(self) -> None:
         engine = ReplayFakePagedEngine(
             prefill_tokens={"a": [10], "b": [20]},

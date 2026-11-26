@@ -10,6 +10,18 @@ from miniengine.kv_memory_pool import KVMemoryPool
 
 
 class KVMemoryPoolBudgetTests(unittest.TestCase):
+    @staticmethod
+    def _cpu_pool() -> KVMemoryPool:
+        return KVMemoryPool(
+            num_pages=4,
+            page_size=2,
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=1,
+            dtype=torch.float32,
+            device="cpu",
+        )
+
     def test_from_budget_uses_only_whole_pages_above_minimum(self) -> None:
         # K + V, 2 layers, 2 KV heads, 4 values/head, float32.
         bytes_per_page = 2 * 2 * 2 * 32 * 4 * 4
@@ -40,6 +52,40 @@ class KVMemoryPoolBudgetTests(unittest.TestCase):
 
         self.assertEqual(pool.num_pages, 16)
         self.assertEqual(pool.num_free, 15)
+
+    def test_free_rejects_duplicate_indices_without_mutating_pool(self) -> None:
+        pool = self._cpu_pool()
+        page = pool.allocate(1)[0]
+
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            pool.free([page, page])
+
+        self.assertEqual(pool.num_free, 2)
+
+    def test_free_rejects_double_free_without_mutating_pool(self) -> None:
+        pool = self._cpu_pool()
+        page = pool.allocate(1)[0]
+        pool.free([page])
+
+        with self.assertRaisesRegex(ValueError, "already free"):
+            pool.free([page])
+
+        self.assertEqual(pool.num_free, 3)
+
+    def test_free_rejects_scratch_out_of_range_and_mixed_invalid_pages(self) -> None:
+        pool = self._cpu_pool()
+        allocated = pool.allocate(1)[0]
+
+        for invalid in (0, -1, pool.num_pages, True):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "page index"):
+                    pool.free([invalid])
+
+        free_page = next(iter(pool.free_page_indices))
+        with self.assertRaisesRegex(ValueError, "already free"):
+            pool.free([allocated, free_page])
+        self.assertEqual(pool.num_free, 2)
+        self.assertNotIn(allocated, pool.free_page_indices)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")

@@ -31,6 +31,10 @@ class FakeEngine:
         self.prefill_batch = self._prefill_batch
         self.decode_batch = self.batched_decode
 
+    @staticmethod
+    def validate_request_capacity(_request: Request) -> None:
+        pass
+
     def _prefill_batch(self, requests: list[Request]) -> list[int]:
         token_ids = []
         for request in requests:
@@ -56,6 +60,9 @@ class FakeEngine:
     @staticmethod
     def release_request(request: Request) -> None:
         request.kv_cache = None
+
+    def finish_request(self, request: Request) -> None:
+        self.release_request(request)
 
     def is_stop_token(self, token_id: int) -> bool:
         return token_id in self.stop_tokens
@@ -301,6 +308,37 @@ class ContinuousBatchSchedulerTest(unittest.TestCase):
         self.assertEqual(engine.batched_decode_calls, [])
         self.assertEqual(request.status, RequestStatus.FINISHED)
         self.assertIsNone(request.kv_cache)
+
+    def test_cancellation_releases_only_the_target_request(self) -> None:
+        engine = FakeEngine(
+            prefill_tokens={"running": 10, "waiting": 20},
+            decode_tokens={"running": [11], "waiting": [21]},
+        )
+        scheduler = Scheduler(engine, SchedulerConfig(max_running=1))
+        running = self._request("running")
+        waiting = self._request("waiting")
+        scheduler.add_request(running)
+        scheduler.add_request(waiting)
+
+        scheduler.step_continuous_batch()
+        self.assertIsNotNone(running.kv_cache)
+        self.assertTrue(scheduler.cancel_request("running"))
+        scheduler.step_continuous_batch()
+
+        self.assertEqual(running.status, RequestStatus.CANCELLED)
+        self.assertIsNone(running.kv_cache)
+        self.assertNotIn("running", scheduler._requests)
+        self.assertEqual(scheduler.total_cancelled, 1)
+        self.assertEqual(waiting.status, RequestStatus.RUNNING)
+        self.assertIsNotNone(waiting.kv_cache)
+        self.assertIn(waiting, scheduler.decode_ready)
+
+    def test_unknown_cancellation_is_a_noop(self) -> None:
+        engine = FakeEngine(prefill_tokens={}, decode_tokens={})
+        scheduler = Scheduler(engine, SchedulerConfig(max_running=1))
+
+        self.assertFalse(scheduler.cancel_request("missing"))
+        self.assertEqual(scheduler.total_cancelled, 0)
 
 
 class SchedulerLoopWakeupTests(unittest.TestCase):

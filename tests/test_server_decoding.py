@@ -9,6 +9,7 @@ import unittest
 from transformers import AutoTokenizer
 
 from miniengine.core import Request, TokenOutput
+from miniengine.engine import Engine
 from miniengine.server import _collect_full_response, _stream_response
 
 
@@ -19,6 +20,9 @@ class _TokenizerOnlyEngine:
             trust_remote_code=True,
             local_files_only=True,
         )
+
+    def create_incremental_decoder(self):
+        return Engine.create_incremental_decoder(self)
 
     def decode_tokens(self, token_ids: list[int]) -> str:
         return self.tokenizer.decode(
