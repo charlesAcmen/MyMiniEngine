@@ -125,9 +125,9 @@ formal console logs, and per-run GPU CSV telemetry are under
 
 ## Full accuracy follow-up — 2026-11-16
 
-The original Part C acceptance ran the two-sample MMLU accuracy smoke through
-the Part B regression gate, but its formal collection compared performance
-only. This follow-up runs both README accuracy datasets across the three Part C
+The original Part C acceptance used a two-sample MMLU accuracy smoke, but its
+formal collection compared performance only. This follow-up runs both README
+accuracy datasets across the three Part C
 execution modes on the same local Qwen3-0.6B model and RTX 3060 12GB.
 
 All conditions used paged KV, BF16, a 256-token page, a 0.60 static-memory
