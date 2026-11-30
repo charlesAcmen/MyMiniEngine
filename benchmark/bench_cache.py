@@ -74,6 +74,10 @@ class Sample:
     start_time: float
     first_token_time: float | None
     end_time: float
+    prompt_preview: str = ""
+    output_text: str = ""
+    finish_reason: str | None = None
+    expected_output_text: str | None = None
 
     @property
     def ttft(self) -> float:
@@ -87,6 +91,12 @@ class Sample:
     def hit_rate(self) -> float:
         return self.cache_hit_tokens / max(1, self.prompt_tokens)
 
+    @property
+    def matches_fixture(self) -> bool | None:
+        if self.expected_output_text is None:
+            return None
+        return self.output_text == self.expected_output_text
+
 
 # ── HTTP helper (streaming so we can measure TTFT) ─────────────────────
 
@@ -96,10 +106,10 @@ async def stream_chat(
     base_url: str,
     messages: list[dict],
     max_tokens: int,
-) -> tuple[str, dict, float, float, float]:
+) -> tuple[str, dict, float, float, float, str | None]:
     """POST /v1/chat/completions with stream=true.
 
-    Returns (full_text, usage, t_start, t_first_token, t_end).
+    Returns (full_text, usage, t_start, t_first_token, t_end, finish_reason).
     """
     payload = {
         "model": "default",
@@ -111,6 +121,7 @@ async def stream_chat(
     parts: list[str] = []
     usage: dict = {}
     t_first: float | None = None
+    finish_reason: str | None = None
     t_start = time.perf_counter()
     async with session.post(
         f"{base_url}/v1/chat/completions", json=payload
@@ -128,14 +139,20 @@ async def stream_chat(
                 continue
             if "usage" in data:
                 usage = data["usage"]
-            delta = data["choices"][0].get("delta", {})
+            choice = data["choices"][0]
+            if choice.get("finish_reason") is not None:
+                finish_reason = str(choice["finish_reason"])
+            delta = choice.get("delta", {})
             content = delta.get("content")
             if content:
                 if t_first is None:
                     t_first = time.perf_counter()
                 parts.append(content)
     t_end = time.perf_counter()
-    return "".join(parts), usage, t_start, (t_first or t_end), t_end
+    return (
+        "".join(parts), usage, t_start, (t_first or t_end), t_end,
+        finish_reason,
+    )
 
 
 # ── Workload: shared prefix ────────────────────────────────────────────
@@ -242,7 +259,7 @@ async def workload_shared(
             except asyncio.QueueEmpty:
                 return
             messages = [{"role": "user", "content": spec.prompt}]
-            _text, usage, t_start, t_first, t_end = await stream_chat(
+            text, usage, t_start, t_first, t_end, finish_reason = await stream_chat(
                 session, base_url, messages, max_tokens
             )
             samples.append(
@@ -258,6 +275,9 @@ async def workload_shared(
                     start_time=t_start,
                     first_token_time=t_first,
                     end_time=t_end,
+                    prompt_preview=spec.prompt,
+                    output_text=text,
+                    finish_reason=finish_reason,
                 )
             )
 
