@@ -129,6 +129,7 @@ class Scheduler(Generic[AdmissionT]):
 
     def add_request(self, request: Request) -> None:
         """Enqueue a request for scheduling."""
+        self.engine.validate_request_capacity(request)
         with self._work_available:
             if request.request_id in self._requests:
                 raise ValueError(f"duplicate request id: {request.request_id}")
