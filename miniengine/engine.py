@@ -252,6 +252,26 @@ class Engine:
         required_pages = self.kv_pool.pages_needed(request.num_input_tokens)
         if required_pages > self.kv_pool.num_usable:
             raise RequestTooLargeError(required_pages, self.kv_pool.num_usable)
+        
+    def prefix_cache_stats(self) -> PrefixCacheStats | None:
+            """Return a transport-neutral cache snapshot for observability."""
+            if self.radix_cache is None:
+                return None
+            if self.kv_pool is None:
+                raise RuntimeError("radix cache requires an initialized KV pool")
+            metrics = self.radix_cache.metrics
+            return PrefixCacheStats(
+                total_lookups=metrics.total_lookups,
+                total_query_tokens=metrics.total_query_tokens,
+                total_hit_tokens=metrics.total_hit_tokens,
+                hit_rate=metrics.hit_rate,
+                total_inserted_pages=metrics.total_inserted_pages,
+                total_evicted_pages=metrics.total_evicted_pages,
+                cached_pages=self.radix_cache.num_cached_pages,
+                evictable_pages=self.radix_cache.num_evictable_pages(),
+                free_pages=self.kv_pool.num_free,
+                usable_pages=self.kv_pool.num_usable,
+            )
     
     def decode_tokens(self, token_ids: list[int]) -> str:
         """Decode one complete generated sequence into user-visible text."""

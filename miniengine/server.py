@@ -157,6 +157,16 @@ async def list_models():
     }
 
 
+@app.get("/cache_stats")
+async def cache_stats():
+    """Expose server-wide prefix-cache ownership and effectiveness counters."""
+    runtime = _require_runtime()
+    stats = runtime.engine.prefix_cache_stats()
+    if stats is None:
+        return {"enabled": False}
+    return {"enabled": True, **asdict(stats)}
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(raw: ChatCompletionRequest):
     runtime = _require_runtime()
