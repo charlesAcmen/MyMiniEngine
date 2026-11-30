@@ -90,6 +90,15 @@ class KVMemoryPool:
 
         # Free list: every page except the reserved scratch page.
         self._free: list[int] = list(range(1, num_pages))
+        #o(1) to check if a page is free or not
+        self._free_set: set[int] = set(self._free)
+        # Allocation may ask an owner-provided policy to reclaim cached pages.
+        # The pool deliberately knows nothing about radix trees or other cache
+        # implementations; it only owns physical-page accounting.
+        self._reclaim_pages: Callable[[int], int] | None = None
+        #def reclaim(n_pages_needed: int) -> int:
+        # ...
+        # return actual_freed_pages
 
         elem = torch.tensor([], dtype=dtype).element_size()
         bytes_total = (
@@ -122,6 +131,12 @@ class KVMemoryPool:
         out = self._free[:num_pages]
         self._free = self._free[num_pages:]
         return out
+
+    def set_page_reclaimer(self, reclaim: Callable[[int], int]) -> None:
+        """Install the single owner policy used to reclaim cached pages."""
+        if self._reclaim_pages is not None and self._reclaim_pages != reclaim:
+            raise RuntimeError("KV pool already has a different page reclaimer")
+        self._reclaim_pages = reclaim
 
     def free(self, page_indices: list[int]) -> None:
         """Return the listed pages to the free pool."""

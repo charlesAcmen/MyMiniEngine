@@ -109,6 +109,7 @@ class Engine:
         self.kv_pool: KVMemoryPool | None = None
         self.paged_attention_ops: PagedAttentionOps | None = None
         self.cuda_graph_runner: CudaGraphRunner | None = None
+        self.radix_cache: RadixCache | None = None
         if self.mode == "paged":
             # The Engine owns resources fixed by the model architecture, dtype,
             # and accelerator for the lifetime of this serving instance.
@@ -120,7 +121,9 @@ class Engine:
             prefill_op, decode_op = require_flash_attention()
             self.paged_attention_ops = PagedAttentionOps(prefill_op, decode_op)
             self.model.set_paged_attention_ops(self.paged_attention_ops)
-            
+            if engine_config.radix_cache_enabled:
+                self.radix_cache = RadixCache(self.kv_pool)
+                self.kv_pool.set_page_reclaimer(self.radix_cache.evict)
 
         # Bind the serving strategy once at construction. Scheduler code calls
         if engine_config.cuda_graph.enabled:
