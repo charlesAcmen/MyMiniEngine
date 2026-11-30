@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 
 import torch
 
@@ -136,6 +137,7 @@ class KVMemoryPool:
             )
         out = self._free[:num_pages]
         self._free = self._free[num_pages:]
+        self._free_set.difference_update(out)
         return out
 
     def set_page_reclaimer(self, reclaim: Callable[[int], int]) -> None:
@@ -148,7 +150,29 @@ class KVMemoryPool:
         """Return the listed pages to the free pool."""
         if not page_indices:
             return
+        #free pages as a transaction: either all succeed or none do
+        if len(set(page_indices)) != len(page_indices):
+            #duplicate page indices in the free request
+            raise ValueError("cannot free duplicate KV page indices")
+        for page_index in page_indices:
+            if (
+                isinstance(page_index, bool)
+                #isinstance(True, int) == True
+                # True == 1
+                # False == 0
+                or not isinstance(page_index, int)
+                or not 1 <= page_index < self.num_pages
+            ):
+                raise ValueError(
+                    f"KV page index must be in [1, {self.num_pages}), "
+                    f"got {page_index!r}"
+                )
+            if page_index in self._free_set:
+                raise ValueError(
+                    f"KV page {page_index} is already free or was never allocated"
+                )
         self._free.extend(page_indices)
+        self._free_set.update(page_indices)
 
     def pages_needed(self, seq_len: int) -> int:
         """How many pages are required to store ``seq_len`` tokens."""
@@ -162,6 +186,16 @@ class KVMemoryPool:
     def num_free(self) -> int:
         """Pages currently available for allocation (excludes scratch)."""
         return len(self._free)
+
+    @property
+    def free_page_indices(self) -> frozenset[int]:
+        """Read-only allocator snapshot for diagnostics and ownership tests."""
+        return frozenset(self._free_set)
+
+    @property
+    def num_usable(self) -> int:
+        """Maximum allocatable pages, excluding reserved implementation pages."""
+        return self.num_pages - 1
 
     @property
     def kv_caches(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
