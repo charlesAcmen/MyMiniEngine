@@ -11,9 +11,98 @@ from benchmark.bench_cache import (
     build_multiturn_fixture,
     build_multiturn_question_matrix,
     parse_multiturn_fixture,
+    stream_chat,
     validate_committed_history_prefix,
     workload_multiturn,
 )
+
+
+class _FakeResponse:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        body: str = "",
+        lines: list[bytes] | None = None,
+    ) -> None:
+        self.status = status
+        self._body = body
+        self.content = self._iter_lines(lines or [])
+
+    @staticmethod
+    async def _iter_lines(lines: list[bytes]):
+        for line in lines:
+            yield line
+
+    async def text(self) -> str:
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, _exc_type, _exc, _traceback) -> None:
+        return None
+
+
+class _FakeSession:
+    def __init__(self, response: _FakeResponse) -> None:
+        self.response = response
+
+    def post(self, _url: str, *, json: dict) -> _FakeResponse:
+        return self.response
+
+
+class CacheBenchmarkHTTPTests(unittest.TestCase):
+    _messages = [{"role": "user", "content": "hello"}]
+
+    def _run(self, response: _FakeResponse):
+        return asyncio.run(
+            stream_chat(
+                _FakeSession(response),
+                "http://unused",
+                self._messages,
+                8,
+            )
+        )
+
+    def test_non_200_http_response_is_reported_with_bounded_body(self) -> None:
+        body = (
+            '{"detail":{"code":"REQUEST_TOO_LARGE",'
+            '"message":"prompt does not fit"}}'
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"HTTP 422: .*REQUEST_TOO_LARGE.*prompt does not fit",
+        ):
+            self._run(_FakeResponse(status=422, body=body))
+
+    def test_sse_error_preserves_structured_diagnostics(self) -> None:
+        event = (
+            b'data: {"error":{"message":"KV pool exhausted",'
+            b'"code":"KV_CAPACITY_EXHAUSTED","type":"server_error",'
+            b'"request_id":"req-7"}}\n\n'
+        )
+
+        with self.assertRaises(RuntimeError) as raised:
+            self._run(_FakeResponse(lines=[event]))
+
+        message = str(raised.exception)
+        self.assertIn("KV pool exhausted", message)
+        self.assertIn("code='KV_CAPACITY_EXHAUSTED'", message)
+        self.assertIn("type='server_error'", message)
+        self.assertIn("request_id='req-7'", message)
+
+    def test_malformed_sse_json_is_reported(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "Malformed SSE JSON"):
+            self._run(_FakeResponse(lines=[b"data: {not-json}\n\n"]))
+
+    def test_missing_sse_choice_is_reported(self) -> None:
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Malformed SSE payload: missing choices\[0\]",
+        ):
+            self._run(_FakeResponse(lines=[b'data: {"usage": {}}\n\n']))
 
 
 class CacheBenchmarkDeterminismTests(unittest.TestCase):

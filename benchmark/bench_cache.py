@@ -126,6 +126,13 @@ async def stream_chat(
     async with session.post(
         f"{base_url}/v1/chat/completions", json=payload
     ) as resp:
+        if resp.status != 200:
+            body = " ".join((await resp.text()).split())
+            detail = f": {body[:500]}" if body else ""
+            raise RuntimeError(
+                f"cache benchmark request failed: HTTP {resp.status}{detail}"
+            )
+
         async for line in resp.content:
             s = line.decode().strip()
             if not s.startswith("data: "):
