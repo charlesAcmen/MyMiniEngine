@@ -168,4 +168,113 @@ class RadixCache:
 
     def reset(self) -> None:
         """Drop the whole tree, return every page to the pool."""
-        raise NotImplementedError("TODO: walk + return_pages(...) + reset root")
+        #check against root is good to go
+        if self.root.ref_count:
+            raise RuntimeError("cannot reset radix cache while pages are pinned")
+        pages = [
+            page
+            for node in self._walk_nodes()
+            for page in node.pages
+        ]
+        self.pool.free(pages)
+        self.root = RadixNode()
+
+    #tuple:hashable, list:mutable
+    def _edge_key(self, tokens: list[int]) -> tuple[int, ...]:
+        """Return the first complete token page used to index a radix edge."""
+        if len(tokens) < self.page_size:
+            raise ValueError("a radix edge must contain at least one complete page")
+        return tuple(tokens[: self.page_size])
+
+    def _common_prefix_tokens(self, left: list[int], right: list[int]) -> int:
+        """Return the common prefix length, rounded down to whole KV pages."""
+        matched = 0
+        limit = min(len(left), len(right))
+        while matched + self.page_size <= limit:
+            end = matched + self.page_size
+            if left[matched:end] != right[matched:end]:
+                break
+            matched = end
+        return matched
+
+    def _new_child(
+        self,
+        parent: RadixNode,
+        tokens: list[int],
+        pages: list[int],
+        now: float,
+    ) -> RadixNode:
+        """Attach one compressed, page-aligned suffix below ``parent``."""
+        if not tokens or len(tokens) % self.page_size:
+            raise ValueError("compressed radix edges must contain complete pages")
+        if len(pages) != len(tokens) // self.page_size:
+            raise ValueError("compressed radix edge token/page lengths disagree")
+        child = RadixNode()
+        child.parent = parent
+        child.key = list(tokens)
+        child.pages = list(pages)
+        #important
+        child.last_access = now
+        page_key = self._edge_key(child.key)
+        if page_key in parent.children:
+            raise RuntimeError("cannot overwrite an existing radix child")
+        parent.children[page_key] = child
+        return child
+
+    def _split_node(
+        self,
+        node: RadixNode,
+        prefix_tokens: int,
+        now: float,
+    ) -> RadixNode:
+        """Split ``node`` at a whole-page boundary and return its new prefix.
+
+        The existing object becomes the suffix so external ``cache_node``
+        references remain valid.  Every lock that reached the old node also
+        traverses the new prefix, hence the prefix inherits ``ref_count``.
+        """
+        if (
+            prefix_tokens <= 0
+            or prefix_tokens >= len(node.key)
+            or prefix_tokens % self.page_size
+        ):
+            raise ValueError("radix split must be inside a page-aligned edge")
+        parent = node.parent
+        if parent is None:
+            raise RuntimeError("radix root cannot be split")
+        old_page_key = self._edge_key(node.key)
+        if parent.children.get(old_page_key) is not node:
+            raise RuntimeError("radix-cache parent/child metadata is inconsistent")
+
+        #new prefix
+        prefix_page_count = prefix_tokens // self.page_size
+        prefix = RadixNode()
+        prefix.parent = parent
+        prefix.key = node.key[:prefix_tokens]
+        prefix.pages = node.pages[:prefix_page_count]
+        #inherit the reference count
+        prefix.ref_count = node.ref_count
+        prefix.last_access = now
+
+        #old node becomes the suffix
+        node.key = node.key[prefix_tokens:]
+        node.pages = node.pages[prefix_page_count:]
+        node.parent = prefix
+        #do not update last_access or ref_count; the suffix is still in use by any active requests
+        #prefix → node
+        prefix.children[self._edge_key(node.key)] = node
+        # parent
+        #   └── prefix
+        #       └── node/suffix
+        parent.children[old_page_key] = prefix
+        return prefix
+
+    def _walk_nodes(self) -> list[RadixNode]:
+        """Return all non-root nodes without exposing traversal to callers."""
+        nodes: list[RadixNode] = []
+        stack = list(self.root.children.values())
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            stack.extend(node.children.values())
+        return nodes
