@@ -68,6 +68,10 @@ class Request:
     status: RequestStatus = RequestStatus.WAITING
     arrival_time: float = field(default_factory=time.time)
 
+    # Number of output_ids already folded into input_ids by recomputation.
+    recomputed_output_tokens: int = 0
+    retraction_count: int = 0
+
     # Per-request KV cache (set by Engine during prefill, updated on each decode)
     kv_cache: Any = None
 
