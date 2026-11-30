@@ -2,17 +2,18 @@
 
 Stores already-computed KV pages keyed by token prefix so a new request whose
 prompt starts with a cached prefix can reuse those pages instead of
-recomputing them.  This file is the **skeleton** — fill in the methods marked
-``TODO``.
+recomputing them. The implementation uses one trie node per complete token
+page. Divergence inside a page therefore creates two page-key children rather
+than unsafe partial-page sharing or page-internal copy-on-write.
 
 The data structure is a radix tree whose nodes own KV pages from the
 ``KVMemoryPool``.  Pages held by the cache are *not* in the pool's free list;
 they return there only when the cache evicts them (LRU) or when an in-flight
 insert chooses to free a redundant duplicate.
 
-Performance counters in ``CacheMetrics`` are read by the ``/cache_stats``
-endpoint and by the scheduler's per-prefill-batch INFO log line.  Update them
-inside your implementation so those observability hooks light up.
+Performance counters are snapshotted by Engine for the ``/cache_stats`` endpoint
+and per-prefill INFO logs. Update them inside your implementation so those
+observability hooks light up.
 """
 
 from __future__ import annotations
@@ -32,10 +33,16 @@ logger = logging.getLogger(__name__)
 class CacheMetrics:
     """Aggregate cache statistics — surfaced via ``/cache_stats``."""
 
+    # Number of admitted prompt-prefix lookups recorded by the cache.
     total_lookups: int = 0
+    # Total prompt tokens presented as lookup queries; "query" here means the
+    # token sequence being searched, not the attention Q tensor or GQA heads.
     total_query_tokens: int = 0
+    # Number of query tokens served by page-aligned cached KV prefixes.
     total_hit_tokens: int = 0
+    # Number of physical KV pages newly adopted by the radix tree.
     total_inserted_pages: int = 0
+    # Number of cached physical KV pages returned to the pool by LRU eviction.
     total_evicted_pages: int = 0
 
     @property
@@ -49,7 +56,7 @@ class RadixNode:
     """A radix-tree node.  Design hints — adjust to fit your implementation:
 
     * ``parent`` / ``children`` form the tree.
-    * ``key`` carries the tokens on the edge from the parent.
+    * ``key`` carries the token IDs on the edge from the parent.
     * ``pages`` are the KV pages corresponding to those tokens; for safety
       against partial-page sharing, keep ``len(key)`` a multiple of
       ``page_size`` and ``len(pages) == len(key) // page_size``.
