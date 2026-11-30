@@ -123,6 +123,12 @@ class KVMemoryPool:
             raise ValueError(f"num_pages must be non-negative, got {num_pages}")
         if num_pages == 0:
             return []
+        if len(self._free) < num_pages and self._reclaim_pages is not None:
+            #cache.evict(num_pages - len(self._free)) is called
+            self._reclaim_pages(num_pages - len(self._free))
+            #returned value is deliberately ignored here
+            #cause self.pool.free(victim.pages) is called inside
+            #where _free is updated already
         if len(self._free) < num_pages:
             raise KVPoolExhaustedError(
                 f"KV pool exhausted: requested {num_pages}, "
