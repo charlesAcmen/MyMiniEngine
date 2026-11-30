@@ -521,10 +521,81 @@ class Engine:
         request.kv_cache = None
 
     def _release_paged_request(self, request: Request) -> None:
-        """Return one paged request's physical pages to this Engine's pool."""
+        """Release private pages and unpin, but never free borrowed pages."""
         if self.kv_pool is None:
             raise RuntimeError("paged request has no KV pool owner")
-        release_request_pages(request, self.kv_pool)
+        borrowed = request.cache_borrowed_pages
+        if not 0 <= borrowed <= len(request.page_table):
+            #like:
+            # page_table = [1, 2]
+            # cache_borrowed_pages = 3
+            raise RuntimeError("invalid borrowed-page count on paged request")
+        #free private pages
+        self.kv_pool.free(request.page_table[borrowed:])
+        if request.cache_node is not None:
+            #pinned some pages in radix cache, so unpin them
+            if self.radix_cache is None:
+                raise RuntimeError("request pins a node but radix cache is disabled")
+            #decrement the reference count of the pinned node in the radix cache
+            self.radix_cache.dec_lock_ref(request.cache_node)
+        request.page_table = []
+        request.kv_seq_len = 0
+        request.cache_borrowed_pages = 0
+        request.cache_node = None
+
+    def _finish_paged_request(self, request: Request) -> None:
+        """Transfer complete committed pages into the cache, then unpin."""
+        if self.kv_pool is None:
+            raise RuntimeError("paged request has no KV pool owner")
+        if self.radix_cache is None:
+            release_request_pages(request, self.kv_pool)
+            return
+        #do not use len(output_ids) cause
+        #len(output_ids) may be greater than kv_seq_len
+        processed_outputs = max(0, request.kv_seq_len - request.num_input_tokens)
+        #for retraction
+        output_start = request.recomputed_output_tokens
+        # for example:
+        # input_ids = [A, B, C]
+        # output_ids = [D, E, F]
+        # processed_outputs = 2
+        # output_start = 0
+        # committed_tokens = [A, B, C, D, E]
+        committed_tokens = request.input_ids + request.output_ids[
+            output_start : output_start + processed_outputs
+        ]
+        #complete pages required
+        cacheable_tokens = (
+            len(committed_tokens) // self.kv_pool.page_size
+        ) * self.kv_pool.page_size
+        cacheable_pages = cacheable_tokens // self.kv_pool.page_size
+        old_node = request.cache_node
+        #KV pages related,transactional operation,if failed,rollback to previous state
+        try:
+            #_leaf: the node in radix tree that represents the prefix of committed_tokens
+            #redundant: the pages that are no longer needed after inserting the new prefix into the radix tree
+            #pages ownership is transferred from req to radix cache, so the pool must free any redundant pages
+            #redundant is common in the same admission batch where
+            #cache was missed at the start,queue finds later reqs prefilled redundant pages
+            _leaf, redundant = self.radix_cache.insert_and_return(
+                #token key
+                committed_tokens[:cacheable_tokens],
+                #physical KV pages
+                request.page_table[:cacheable_pages],
+            )
+            self.kv_pool.free(redundant)
+            # The non-page-aligned tail remains request-private and cannot be
+            # represented safely in the radix tree.
+            self.kv_pool.free(request.page_table[cacheable_pages:])
+            if old_node is not None:
+                self.radix_cache.dec_lock_ref(old_node)
+        except Exception:
+            self._release_paged_request(request)
+            raise
+        request.page_table = []
+        request.kv_seq_len = 0
+        request.cache_borrowed_pages = 0
+        request.cache_node = None
 
 
     @torch.inference_mode()
