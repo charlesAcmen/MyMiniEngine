@@ -565,7 +565,16 @@ async def async_main(args, requests_pool, concurrencies):
 
     for conc in concurrencies:
         # Use a fresh copy of requests each time
-        reqs = requests_pool[:args.num_requests]
+        reqs = [dict(request) for request in requests_pool[:args.num_requests]]
+        if conc == max(concurrencies):
+            capture_indices = set(
+                evenly_spaced_indices(len(reqs), args.show_samples)
+            )
+            for request in reqs:
+                #flag to show if this req is one of the evenly spaced samples to capture output for
+                request["capture_output"] = (
+                    request["request_index"] in capture_indices
+                )
         print(f"\n  Running concurrency={conc} ({len(reqs)} requests)...", flush=True)
 
         t0 = time.perf_counter()
