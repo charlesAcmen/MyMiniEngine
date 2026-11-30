@@ -468,9 +468,9 @@ def result_parameters(args) -> dict:
         "input_len_min_ratio": args.input_len_min_ratio,
         "concurrencies": args.concurrencies,
         "prompt_data_dir": str(args.prompt_data_dir),
-        "sampling_config": getattr(args, "sampling_config", None),
-        "engine_config": getattr(args, "engine_config", None),
-        "scheduler_config": getattr(args, "scheduler_config", None),
+        "sampling_config": args.sampling_config,
+        "engine_config": args.engine_config,
+        "scheduler_config": args.scheduler_config,
         "seed": args.seed,
     }
 
