@@ -62,6 +62,9 @@ class Request:
     max_new_tokens: int = 256
     # Benchmark-only: continue to the length limit even after an EOS token.
     ignore_eos: bool = False
+    # Stable client-visible prompt accounting. Retraction extends input_ids
+    # with already-streamed output to rebuild KV, but must not inflate usage.
+    prompt_token_count: int = field(init=False)
     status: RequestStatus = RequestStatus.WAITING
     arrival_time: float = field(default_factory=time.time)
 
@@ -77,6 +80,9 @@ class Request:
     # Streaming output channel — scheduler pushes, server consumes
     token_queue: queue.Queue = field(default_factory=queue.Queue)
 
+    def __post_init__(self) -> None:
+        self.prompt_token_count = len(self.input_ids)
+
     # ── Derived properties ─────────────────────────────────────────────
 
     @property
@@ -86,6 +92,10 @@ class Request:
     @property
     def num_output_tokens(self) -> int:
         return len(self.output_ids)
+
+    @property
+    def num_prompt_tokens(self) -> int:
+        return self.prompt_token_count
 
     @property
     def is_finished(self) -> bool:
