@@ -65,6 +65,10 @@ from miniengine.cli import (
 class RequestMetrics:
     input_len: int
     target_output_len: int | None
+    request_index: int = 0
+    prompt_preview: str = ""
+    output_preview: str = ""
+    finish_reason: str | None = None
     start_time: float = 0.0
     first_token_time: float | None = None
     end_time: float | None = None
@@ -244,7 +248,9 @@ def prepare_requests(
         )
         requests.append(
             {
+                "request_index": i,
                 "messages": messages,
+                "prompt_preview": messages[-1]["content"],
                 "max_tokens": req_output_len if req_output_len is not None else max_tokens,
                 "input_len": actual_input_len,
                 "output_len": req_output_len,
@@ -272,6 +278,8 @@ async def send_request(
     metrics = RequestMetrics(
         input_len=request["input_len"],
         target_output_len=request["output_len"],
+        request_index=request["request_index"],
+        prompt_preview=clip_text(request["prompt_preview"], 240),
     )
     payload = {
         "model": "default",
@@ -284,6 +292,7 @@ async def send_request(
 
     metrics.start_time = time.perf_counter()
     received_usage = False
+    output_parts: list[str] = []
     try:
         async with session.post(
             f"{base_url}/v1/chat/completions", json=payload,
@@ -319,6 +328,13 @@ async def send_request(
                 except (KeyError, IndexError, TypeError):
                     metrics.error = "Malformed SSE payload: missing choices[0]"
                     break
+                finish_reason = choice.get("finish_reason")
+                if finish_reason is not None:
+                    metrics.finish_reason = str(finish_reason)
+                if request.get("capture_output"):
+                    content = choice.get("delta", {}).get("content")
+                    if content and sum(len(part) for part in output_parts) < 800:
+                        output_parts.append(content)
                 # A streamed item represents one sampled id today, but text is
                 # not a token counter: EOS/special ids can decode to "".
                 if choice.get("finish_reason") is None and metrics.first_token_time is None:
@@ -337,6 +353,7 @@ async def send_request(
         metrics.error = f"{type(exc).__name__}: {detail}"
 
     metrics.end_time = time.perf_counter()
+    metrics.output_preview = clip_text("".join(output_parts), 800)
     if metrics.error is None and not received_usage:
         metrics.error = "Server did not return usage.completion_tokens"
     return metrics
@@ -638,7 +655,8 @@ def main():
         "--concurrencies",
         type=positive_int_csv,
         default="1,2,4,8,16,32",
-        help="Comma-separated concurrency levels to sweep",
+        help="Comma-separated concurrency levels swept sequentially against the same server; "
+        "use one level per fresh-server prefix-cache trial",
     )
     p.add_argument(
         "--prompt-data-dir",
