@@ -362,10 +362,10 @@ def result_parameters(args) -> dict:
         "max_tokens": args.max_tokens,
         "concurrency": args.concurrency,
         "base_url": args.base_url,
-        "model": getattr(args, "model", None),
-        "sampling_config": getattr(args, "sampling_config", None),
-        "engine_config": getattr(args, "engine_config", None),
-        "scheduler_config": getattr(args, "scheduler_config", None),
+        "model": args.model,
+        "sampling_config": args.sampling_config,
+        "engine_config": args.engine_config,
+        "scheduler_config": args.scheduler_config,
         "subjects": args.subjects,
     }
 
