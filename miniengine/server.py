@@ -302,9 +302,10 @@ def _make_stream_chunk(
 
 def _usage_for(req: Request) -> dict[str, int]:
     return {
-        "prompt_tokens": req.num_input_tokens,
+        "prompt_tokens": req.num_prompt_tokens,
         "completion_tokens": req.num_output_tokens,
-        "total_tokens": req.num_input_tokens + req.num_output_tokens,
+        "total_tokens": req.num_prompt_tokens + req.num_output_tokens,
+        "cache_hit_tokens": req.cache_hit_tokens,
     }
 
 
