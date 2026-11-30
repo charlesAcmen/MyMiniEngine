@@ -19,12 +19,11 @@ import logging
 import time
 import uuid
 from dataclasses import asdict, dataclass
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Callable, Protocol
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from tokenizers.decoders import DecodeStream
 
 from miniengine.config import SamplingConfig, validate_runtime_configs
 from miniengine.core import (
@@ -38,6 +37,15 @@ from miniengine.engine import Engine
 from miniengine.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
+
+class IncrementalTextDecoder(Protocol):
+    def step(self, token_id: int) -> str | None: ...
+
+
+class ResponseEngine(Protocol):
+    def create_incremental_decoder(self) -> IncrementalTextDecoder: ...
+    def decode_tokens(self, token_ids: list[int]) -> str: ...
+
 
 @dataclass(frozen=True)
 class Runtime:
@@ -199,12 +207,19 @@ async def chat_completions(raw: ChatCompletionRequest):
 
     if raw.stream:
         return StreamingResponse(
-            _stream_response(req, raw.model or runtime.model_id, runtime.engine),
+            _stream_response(
+                req,
+                raw.model or runtime.model_id,
+                runtime.engine,
+                runtime.scheduler.cancel_request,
+            ),
             media_type="text/event-stream",
         )
 
     # Non-streaming: collect full response
-    full_text = await _collect_full_response(req, runtime.engine)
+    full_text = await _collect_full_response(
+        req, runtime.engine, runtime.scheduler.cancel_request
+    )
     return _make_completion_response(
         req, raw.model or runtime.model_id, full_text
     )
@@ -214,61 +229,89 @@ async def chat_completions(raw: ChatCompletionRequest):
 
 
 async def _stream_response(
-    req: Request, model: str, response_engine: Engine
+    req: Request,
+    model: str,
+    response_engine: ResponseEngine,
+    cancel_request: Callable[[str], bool] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Yield SSE chunks as tokens arrive from the scheduler."""
     loop = asyncio.get_event_loop()
-    decode_stream: DecodeStream | None = None
-    while True:
-        output: TokenOutput = await loop.run_in_executor(
-            None, req.token_queue.get
-        )
-        if output.error is not None:
-            error = {
-                "error": {
-                    "message": output.error,
-                    "type": "server_error",
-                    "request_id": req.request_id,
-                }
-            }
-            yield f"data: {json.dumps(error)}\n\n"
-            yield "data: [DONE]\n\n"
-            return
-        if output.finished:
-            chunk = _make_stream_chunk(
-                req.request_id,
-                model,
-                content="",
-                finish_reason="length" if req.is_finished else "stop",
-                usage=_usage_for(req),
+    decoder = None
+    terminal = False
+    try:
+        while True:
+            output: TokenOutput = await loop.run_in_executor(
+                None, req.token_queue.get
             )
+            if output.error is not None:
+                terminal = True
+                error = {
+                    "error": {
+                        "message": output.error,
+                        "type": "server_error",
+                        "request_id": req.request_id,
+                    }
+                }
+                if output.error_code is not None:
+                    error["error"]["code"] = output.error_code
+                yield f"data: {json.dumps(error)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+            if output.finished:
+                terminal = True
+                chunk = _make_stream_chunk(
+                    req.request_id,
+                    model,
+                    content="",
+                    finish_reason="length" if req.is_finished else "stop",
+                    usage=_usage_for(req),
+                )
+                yield f"data: {json.dumps(chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+            if decoder is None:
+                decoder = response_engine.create_incremental_decoder()
+            text = decoder.step(output.token_id)
+            if text is None:
+                continue
+            chunk = _make_stream_chunk(req.request_id, model, content=text)
             yield f"data: {json.dumps(chunk)}\n\n"
-            yield "data: [DONE]\n\n"
-            return
-        # Byte-fallback tokenizers may need several token ids before a complete
-        # Unicode fragment is available for the HTTP stream.
-        if decode_stream is None:
-            decode_stream = DecodeStream([], skip_special_tokens=True)
-        text = decode_stream.step(
-            response_engine.tokenizer.backend_tokenizer, output.token_id
-        )
-        if text is None:
-            continue
-        chunk = _make_stream_chunk(req.request_id, model, content=text)
-        yield f"data: {json.dumps(chunk)}\n\n"
+    finally:
+        if not terminal and cancel_request is not None:
+            cancel_request(req.request_id)
 
 
-async def _collect_full_response(req: Request, response_engine: Engine) -> str:
+async def _collect_full_response(
+    req: Request,
+    response_engine: ResponseEngine,
+    cancel_request: Callable[[str], bool] | None = None,
+) -> str:
     """Block until the request finishes and return the full text."""
     loop = asyncio.get_event_loop()
-    while True:
-        output: TokenOutput = await loop.run_in_executor(
-            None, req.token_queue.get
-        )
-        if output.error is not None:
-            raise HTTPException(status_code=500, detail=output.error)
-        if output.finished:
-            break
+    terminal = False
+    try:
+        while True:
+            output: TokenOutput = await loop.run_in_executor(
+                None, req.token_queue.get
+            )
+            if output.error is not None:
+                terminal = True
+                if output.error_code == KV_CAPACITY_EXHAUSTED:
+                    raise HTTPException(
+                        status_code=503,
+                        detail={
+                            "code": output.error_code,
+                            "message": output.error,
+                            "request_id": req.request_id,
+                        },
+                    )
+                raise HTTPException(status_code=500, detail=output.error)
+            if output.finished:
+                terminal = True
+                break
+    finally:
+        if not terminal and cancel_request is not None:
+            cancel_request(req.request_id)
     return response_engine.decode_tokens(req.output_ids)
 
 
