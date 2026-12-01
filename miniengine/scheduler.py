@@ -132,12 +132,11 @@ class Scheduler(Generic[AdmissionT]):
 
     def add_request(self, request: Request) -> None:
         """Enqueue a request for scheduling."""
-        self.engine.validate_request_capacity(request)
         with self._work_available:
             if request.request_id in self._requests:
                 raise ValueError(f"duplicate request id: {request.request_id}")
+            self._enqueue_waiting_request(request)
             self._requests[request.request_id] = request
-            self.waiting.append(request)
             logger.debug(
                 "Enqueued request %s  (prompt_len=%d, waiting=%d)",
                 request.request_id,
