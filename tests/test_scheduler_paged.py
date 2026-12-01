@@ -61,8 +61,10 @@ class FakePagedEngine:
         self.prefill_batch = self.paged_prefill
         self.decode_batch = self.paged_decode
 
-    def validate_request_capacity(self, request: Request) -> None:
-        Engine.validate_request_capacity(self, request)
+    def validate_request_capacity(
+        self, request: Request, *, num_input_tokens: int | None = None
+    ) -> None:
+        Engine.validate_request_capacity(self, request, num_input_tokens=num_input_tokens)
 
     def try_prepare_paged_prefill(
         self,
@@ -114,11 +116,13 @@ class PrefixCachingFakePagedEngine(FakePagedEngine):
         self,
         prefill_tokens: dict[str, int],
         decode_tokens: dict[str, list[int]],
+        num_pages: int = 12,
     ) -> None:
-        super().__init__(prefill_tokens, decode_tokens, num_pages=12)
+        super().__init__(prefill_tokens, decode_tokens, num_pages=num_pages)
         self.radix_cache = RadixCache(self.kv_pool)
         self.kv_pool.set_page_reclaimer(self.radix_cache.evict)
         self.suffix_batches: list[list[tuple[str, int, int]]] = []
+        self.prefill_page_tables: list[dict[str, list[int]]] = []
         self.finish_request = self._finish_paged_request
 
     def prepare_prefix_cache_match(
@@ -148,6 +152,12 @@ class PrefixCachingFakePagedEngine(FakePagedEngine):
         )
         allocate_prefill_suffix_pages(suffixes, self.kv_pool)
         commit_prefill_suffixes(suffixes)
+        self.prefill_page_tables.append(
+            {
+                suffix.request.request_id: suffix.request.page_table.copy()
+                for suffix in suffixes
+            }
+        )
         return [
             self.prefill_tokens[suffix.request.request_id]
             if suffix.completes_prompt
@@ -272,6 +282,66 @@ class PagedSchedulerTest(unittest.TestCase):
 
         self.assertEqual(scheduler.step_paged(), [b])
         self.assertEqual(engine.radix_cache.root.ref_count, 0)
+
+    def test_same_batch_duplicate_prefix_converges_to_one_cached_page(self) -> None:
+        engine = PrefixCachingFakePagedEngine(
+            prefill_tokens={"a": 10, "b": 20},
+            decode_tokens={"a": [11], "b": [21]},
+        )
+        scheduler = Scheduler(engine, SchedulerConfig(max_running=2))
+        shared_prompt = [0, 1, 2, 3, 4, 5]
+        a = Request(
+            request_id="a",
+            input_ids=shared_prompt.copy(),
+            max_new_tokens=3,
+        )
+        b = Request(
+            request_id="b",
+            input_ids=shared_prompt.copy(),
+            max_new_tokens=3,
+        )
+        scheduler.add_request(a)
+        scheduler.add_request(b)
+
+        # Both admissions happen before either request publishes its prompt, so
+        # both must initially prefill the complete six-token prompt.
+        self.assertEqual(scheduler.step_paged(), [])
+        self.assertEqual(
+            engine.suffix_batches,
+            [[("a", 0, 6), ("b", 0, 6)]],
+        )
+
+        prepublication_pages = engine.prefill_page_tables[0]
+        a_original_prefix = prepublication_pages["a"][0]
+        b_redundant_prefix = prepublication_pages["b"][0]
+        self.assertNotEqual(a_original_prefix, b_redundant_prefix)
+
+        # A publishes first, so its page becomes canonical. B replaces its own
+        # duplicate page with A's page, and the redundant B1 page returns to the
+        # pool immediately.
+        self.assertEqual(a.page_table[0], a_original_prefix)
+        self.assertEqual(b.page_table[0], a_original_prefix)
+        self.assertNotEqual(b.page_table[0], b_redundant_prefix)
+        self.assertIn(b_redundant_prefix, engine.kv_pool.free_page_indices)
+        self.assertNotIn(a_original_prefix, engine.kv_pool.free_page_indices)
+
+        # Publication keeps one canonical page for the shared four-token
+        # prefix. Each active request pins that page but keeps its own partial
+        # tail page private until release.
+        self.assertEqual(engine.radix_cache.num_cached_pages, 1)
+        self.assertEqual(a.cache_borrowed_pages, 1)
+        self.assertEqual(b.cache_borrowed_pages, 1)
+        self.assertEqual(a.page_table[0], b.page_table[0])
+        self.assertNotEqual(a.page_table[1], b.page_table[1])
+        self.assertEqual(engine.radix_cache.root.ref_count, 2)
+        self.assertEqual(engine.kv_pool.num_free, 8)
+
+        engine.release_request(a)
+        engine.release_request(b)
+
+        self.assertEqual(engine.radix_cache.root.ref_count, 0)
+        self.assertEqual(engine.radix_cache.num_cached_pages, 1)
+        self.assertEqual(engine.kv_pool.num_free, 10)
 
     def test_publication_failure_releases_committed_prefill_before_requeue(self) -> None:
         engine = PrefixCachingFakePagedEngine(
@@ -552,6 +622,116 @@ class PagedSchedulerTest(unittest.TestCase):
         self.assertEqual(engine.radix_cache.root.ref_count, 0)
         self.assertGreaterEqual(engine.radix_cache.num_cached_pages, 1)
         self.assertEqual(victim.input_ids[-2:], [10, 11])
+
+
+    def test_full_cache_partial_match_can_evict_suffix_and_finish(self) -> None:
+        for prompt in ([0, 1, 2, 3, 99], list(range(12))):
+            with self.subTest(prompt=prompt):
+                engine = PrefixCachingFakePagedEngine(
+                    prefill_tokens={"short": 20}, decode_tokens={}, num_pages=4,
+                )
+                pages = engine.kv_pool.allocate(3)
+                engine.radix_cache.insert_and_return(list(range(12)), pages)
+                scheduler = Scheduler(engine, SchedulerConfig(max_running=1))
+                request = Request("short", input_ids=prompt, max_new_tokens=1)
+                scheduler.add_request(request)
+                self.assertEqual(scheduler.step_paged(), [request])
+                self.assertEqual(request.status, RequestStatus.FINISHED)
+                self.assertEqual(request.output_ids, [20])
+                self.assertGreater(request.cache_hit_tokens, 0)
+                self.assertGreater(engine.radix_cache.metrics.total_evicted_pages, 0)
+                self.assertEqual(engine.radix_cache.root.ref_count, 0)
+                engine.radix_cache.reset()
+                self.assertEqual(engine.kv_pool.num_free, engine.kv_pool.num_usable)
+
+    def test_impossible_replay_is_rejected_before_request_state_changes(self) -> None:
+        engine = PrefixCachingFakePagedEngine({}, {}, num_pages=3)
+        request = Request("large-replay", input_ids=list(range(8)), output_ids=[20])
+        request.status = RequestStatus.RUNNING
+        request.page_table = engine.kv_pool.allocate(2)
+        request.kv_seq_len = 8
+        engine.publish_prompt_prefix(request)
+        pages = request.page_table.copy()
+        node = request.cache_node
+        with self.assertRaises(RequestTooLargeError):
+            engine.prepare_retracted_request(request)
+        self.assertEqual(request.input_ids, list(range(8)))
+        self.assertEqual(request.page_table, pages)
+        self.assertEqual(request.kv_seq_len, 8)
+        self.assertIs(request.cache_node, node)
+        self.assertEqual(node.ref_count, 1)
+        self.assertEqual(request.retraction_count, 0)
+        self.assertEqual(request.recomputed_output_tokens, 0)
+        engine.release_request(request)
+        engine.radix_cache.reset()
+        self.assertEqual(engine.kv_pool.num_free, engine.kv_pool.num_usable)
+
+    def test_shared_full_pool_cannot_leave_impossible_replay_waiting(self) -> None:
+        engine = PrefixCachingFakePagedEngine(
+            prefill_tokens={"small": 30}, decode_tokens={}, num_pages=3,
+        )
+        pages = engine.kv_pool.allocate(2)
+        leaf, _ = engine.radix_cache.insert_and_return(list(range(8)), pages)
+        scheduler = Scheduler(engine, SchedulerConfig(max_running=2, retraction_enabled=True))
+        active = []
+        for index, name in enumerate(("a", "b")):
+            request = Request(name, input_ids=list(range(8)), max_new_tokens=10,
+                              arrival_time=float(index))
+            scheduler.add_request(request)
+            request.status = RequestStatus.RUNNING
+            request.output_ids = [20]
+            request.page_table = pages.copy()
+            request.kv_seq_len = 8
+            request.cache_borrowed_pages = 2
+            request.cache_node = leaf
+            engine.radix_cache.inc_lock_ref(leaf)
+            active.append(request)
+        scheduler.waiting.clear()
+        scheduler.decode_ready = active.copy()
+        small = Request("small", input_ids=[99], max_new_tokens=1)
+        scheduler.add_request(small)
+        scheduler.step_paged()
+        self.assertEqual(active[1].status, RequestStatus.FAILED)
+        self.assertEqual(active[1].input_ids, list(range(8)))
+        self.assertEqual([request.request_id for request in scheduler.waiting], ["small"])
+        scheduler.step_paged()
+        self.assertEqual(active[0].status, RequestStatus.FAILED)
+        self.assertEqual(scheduler.step_paged(), [small])
+        self.assertEqual(scheduler.total_retracted, 0)
+        self.assertEqual(scheduler.total_failed, 2)
+        self.assertEqual(scheduler._requests, {})
+        self.assertEqual(engine.radix_cache.root.ref_count, 0)
+        for request in active:
+            failure = request.token_queue.get_nowait()
+            self.assertTrue(failure.finished)
+            self.assertEqual(failure.error_code, KV_CAPACITY_EXHAUSTED)
+            self.assertTrue(request.token_queue.empty())
+        engine.radix_cache.reset()
+        self.assertEqual(engine.kv_pool.num_free, engine.kv_pool.num_usable)
+
+    def test_requeue_reuses_capacity_gate_without_duplicate_registration(self) -> None:
+        engine = ReplayFakePagedEngine(
+            prefill_tokens={"a": [10], "b": [20, 21]},
+            decode_tokens={"a": [11], "b": [22]}, num_pages=12,
+        )
+        scheduler = Scheduler(engine, SchedulerConfig(max_running=2, retraction_enabled=True))
+        a = self._request("a", 20)
+        b = Request("b", input_ids=list(range(20)), max_new_tokens=3,
+                    arrival_time=a.arrival_time + 1)
+        scheduler.add_request(a)
+        scheduler.add_request(b)
+        with patch.object(engine, "validate_request_capacity",
+                          wraps=engine.validate_request_capacity) as validate:
+            scheduler.step_paged()
+        self.assertEqual(validate.call_count, 2)  # projected replay + actual enqueue
+        self.assertEqual(validate.call_args_list[0].kwargs, {"num_input_tokens": 21})
+        self.assertEqual(validate.call_args_list[1].args, (b,))
+        self.assertIs(scheduler._requests["b"], b)
+        self.assertEqual(list(scheduler.waiting), [b])
+        self.assertEqual(scheduler.step_paged(), [a])
+        self.assertEqual(scheduler.step_paged(), [b])
+        self.assertEqual(b.output_ids, [20, 21, 22])
+        self.assertEqual(scheduler._requests, {})
 
 
 if __name__ == "__main__":

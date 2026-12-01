@@ -125,6 +125,51 @@ class CacheCudaIntegrationTests(unittest.TestCase):
         cache.reset()
         self.assertEqual(pool.num_free, pool.num_usable)
 
+    def test_full_compressed_cache_can_serve_a_shorter_branch(self) -> None:
+        engine = Engine(
+            str(MODEL_DIR),
+            EngineConfig(mode="paged", mem_fraction_static=0.20,
+                         radix_cache_enabled=False),
+            SamplingConfig(temperature=0, top_p=1, top_k=0),
+        )
+        old_pool = engine.kv_pool
+        pool = KVMemoryPool(
+            num_pages=4, page_size=256,
+            num_layers=old_pool.num_layers, num_kv_heads=old_pool.num_kv_heads,
+            head_dim=old_pool.head_dim, dtype=old_pool.dtype, device=old_pool.device,
+        )
+        engine.kv_pool = pool
+        engine.radix_cache = RadixCache(pool)
+        pool.set_page_reclaimer(engine.radix_cache.evict)
+        old_pool = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        scheduler = Scheduler(engine, SchedulerConfig(max_running=1))
+        token = engine.tokenizer.encode(" shared", add_special_tokens=False)[0]
+        suffix = engine.tokenizer.encode(" suffix", add_special_tokens=False)[0]
+        prompt = [token] * 256 + [suffix]
+
+        reference = Request("cold-reference", input_ids=prompt.copy(),
+                            max_new_tokens=2, ignore_eos=True)
+        self._run_to_completion(scheduler, reference)
+        cache = engine.radix_cache
+        cache.reset()
+        seed = Request("fill-pool", input_ids=[token] * 768,
+                       max_new_tokens=1, ignore_eos=True)
+        self._run_to_completion(scheduler, seed)
+        self.assertEqual(pool.num_free, 0)
+        self.assertEqual(cache.num_cached_pages, 3)
+
+        branch = Request("shorter-branch", input_ids=prompt.copy(),
+                         max_new_tokens=2, ignore_eos=True)
+        self._run_to_completion(scheduler, branch)
+        self.assertEqual(branch.cache_hit_tokens, 256)
+        self.assertEqual(branch.output_ids, reference.output_ids)
+        self.assertEqual(cache.metrics.total_evicted_pages, 2)
+        self.assertEqual(cache.root.ref_count, 0)
+        cache.reset()
+        self.assertEqual(pool.num_free, pool.num_usable)
+
     def test_cache_hit_works_with_compile_and_cuda_graph_decode(self) -> None:
         engine = Engine(
             str(MODEL_DIR),

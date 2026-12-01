@@ -164,6 +164,39 @@ class EngineRadixCacheLifecycleTests(unittest.TestCase):
         self.assertEqual(second.cache_borrowed_pages, 1)
         self.engine.rollback_prefix_cache_match(second)
 
+    def test_shorter_prompt_publication_extends_borrowed_prefix_pin(
+        self,
+    ) -> None:
+        longer = self._completed_request("longer", [1, 2, 3, 4, 5, 6])
+        self.engine._finish_paged_request(longer)
+        canonical_pages = self.cache.match_prefix(longer.input_ids).matched_pages
+        self.assertEqual(len(self.cache._walk_nodes()), 1)
+
+        shorter = Request(request_id="shorter", input_ids=[1, 2, 3, 4])
+        _suffix, match = self.engine.prepare_prefix_cache_match(shorter)
+        self.assertEqual(match.matched_tokens, 2)
+        self.assertEqual(shorter.page_table, canonical_pages[:1])
+        old_prefix_node = shorter.cache_node
+
+        private_query_page = self.pool.allocate(1)[0]
+        shorter.page_table.append(private_query_page)
+        shorter.kv_seq_len = shorter.num_input_tokens
+        self.engine.publish_prompt_prefix(shorter)
+
+        self.assertEqual(shorter.page_table, canonical_pages[:2])
+        self.assertIn(private_query_page, self.pool.free_page_indices)
+        self.assertIsNot(shorter.cache_node, old_prefix_node)
+        # Borrowing already split the edge after its first page. Publishing
+        # the second page extends the pin below that existing shared prefix.
+        self.assertIs(shorter.cache_node.parent, old_prefix_node)
+        self.assertEqual(shorter.cache_node.ref_count, 1)
+        self.assertEqual(old_prefix_node.ref_count, 1)
+        self.assertEqual(self.cache.root.ref_count, 1)
+
+        self.engine._release_paged_request(shorter)
+        self.assertEqual(self.cache.root.ref_count, 0)
+        self.assertEqual(self.cache.num_cached_pages, 3)
+
     def test_only_output_tokens_already_processed_into_kv_are_cached(self) -> None:
         request = self._completed_request(
             "turn",
