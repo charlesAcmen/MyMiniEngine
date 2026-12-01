@@ -552,6 +552,132 @@ class Engine:
                 release_request_pages(request, pool)
             raise
 
+    def prepare_prefix_cache_match(self, request: Request) -> tuple[PrefillSuffix, MatchResult]:
+        """Borrow and pin the longest safe page-aligned prompt prefix.
+
+        At least one query token must remain because the radix cache stores KV,
+        not the final hidden state or vocabulary logits needed for sampling.
+        Matching splits a compressed edge at the borrowing boundary before
+        locking, so this request does not pin any unmatched suffix pages.
+        The scheduler records metrics only after capacity admission succeeds.
+        """
+        if self.radix_cache is None or self.kv_pool is None:
+            raise RuntimeError("prefix-cache matching requires paged cache mode")
+        if request.page_table or request.kv_seq_len or request.cache_node is not None:
+            #req has to be in a clean state before preparing prefix cache match
+            raise ValueError("request already owns or borrows paged KV state")
+        if request.num_input_tokens < 1:
+            raise ValueError("prefix-cache prefill requires a non-empty prompt")
+
+        max_match_tokens = (
+            #-1: leave at least one query token for the model to compute hidden state and logits
+            (request.num_input_tokens - 1) // self.kv_pool.page_size
+        ) * self.kv_pool.page_size
+        match = self.radix_cache.match_prefix(
+            request.input_ids,
+            max_match_tokens=max_match_tokens,
+            #potential failed admission because of insufficient free pages
+            record_metrics=False,
+            #pin last matched node
+            split_at_match=True,
+        )
+        if match.last_node is not None:
+            self.radix_cache.inc_lock_ref(match.last_node)
+        #avoid same list object being shared between req and MatchResult
+        request.page_table = match.matched_pages.copy()
+        request.kv_seq_len = match.matched_tokens
+        #log and benchmark
+        request.cache_hit_tokens = match.matched_tokens
+        request.cache_borrowed_pages = len(match.matched_pages)
+        #future unpin
+        request.cache_node = match.last_node
+        return (
+            PrefillSuffix(
+                request=request,
+                start=match.matched_tokens,
+                end=request.num_input_tokens,
+            ),
+            match,
+        )
+
+    def record_prefix_cache_match(
+        self, request: Request, match: MatchResult
+    ) -> None:
+        """Count a prepared lookup only after the scheduler admits it."""
+        if self.radix_cache is None:
+            raise RuntimeError("radix cache is disabled")
+        self.radix_cache.record_match(request.num_input_tokens, match)
+
+    def rollback_prefix_cache_match(self, request: Request) -> None:
+        """Undo one prepared admission without freeing cache-owned pages."""
+        if self.radix_cache is None:
+            raise RuntimeError("radix cache is disabled")
+        if len(request.page_table) != request.cache_borrowed_pages:
+            #page_table length = 5
+            # borrowed_pages = 3        
+            raise RuntimeError("cannot roll back after private suffix pages were retained")
+        if request.cache_node is not None:
+            #unpin,rather than direct free,which belongs to radix cache
+            self.radix_cache.dec_lock_ref(request.cache_node)
+        #clean up request state to avoid double unpin or double free
+        request.page_table = []
+        request.kv_seq_len = 0
+        request.cache_hit_tokens = 0
+        request.cache_borrowed_pages = 0
+        request.cache_node = None
+
+    def publish_prompt_prefix(self, request: Request) -> None:
+        """Publish complete prompt pages while the request keeps decoding.
+
+        The radix cache becomes the owner of every complete prompt page. The
+        active request immediately pins the published path and continues to
+        reference those same physical pages; only a non-aligned tail remains
+        request-private. This transition happens only after full prefill and
+        sampling have committed successfully.
+        """
+        if self.radix_cache is None or self.kv_pool is None:
+            raise RuntimeError("prompt publication requires paged cache mode")
+        if request.kv_seq_len != request.num_input_tokens:
+            #ensure whole prompt kv is commited
+            raise ValueError("only a fully committed prompt can be published")
+
+        cacheable_tokens = (
+            request.num_input_tokens // self.kv_pool.page_size
+        ) * self.kv_pool.page_size
+        #whole page
+        cacheable_pages = cacheable_tokens // self.kv_pool.page_size
+        if cacheable_pages <= request.cache_borrowed_pages:
+            #no publish required
+            return
+
+        old_node = request.cache_node
+        leaf, redundant = self.radix_cache.insert_and_return(
+            request.input_ids[:cacheable_tokens],
+            request.page_table[:cacheable_pages],
+        )
+        #look up once after insertion to get canonical page IDs
+        canonical = self.radix_cache.match_prefix(
+            request.input_ids,
+            max_match_tokens=cacheable_tokens,
+            record_metrics=False,
+        )
+        if (
+            canonical.matched_tokens != cacheable_tokens
+            or len(canonical.matched_pages) != cacheable_pages
+            or canonical.last_node is not leaf
+        ):
+            raise RuntimeError("published prompt is not recoverable from radix cache")
+
+        # Acquire the new, longer path before releasing the old prefix pin.
+        self.radix_cache.inc_lock_ref(leaf)
+        request.page_table[:cacheable_pages] = canonical.matched_pages
+        #Radix Cache owns the pages
+        request.cache_borrowed_pages = cacheable_pages
+        request.cache_node = leaf
+        self.kv_pool.free(redundant)
+        if old_node is not None:
+            self.radix_cache.dec_lock_ref(old_node)
+
     @torch.inference_mode()
     def paged_prefill_suffixes(
         self, suffixes: list[PrefillSuffix]
