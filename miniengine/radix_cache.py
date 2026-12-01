@@ -152,7 +152,98 @@ class RadixCache:
         pool.  Update ``metrics.total_inserted_pages`` to reflect what
         actually got added.
         """
-        raise NotImplementedError("TODO: walk down, split at page boundaries")
+        if len(tokens) % self.page_size:
+            #guarantee avoiding partial-page sharing, the caller must only insert complete pages
+            raise ValueError("radix-cache insertion must be page-aligned")
+        expected_pages = len(tokens) // self.page_size
+        if len(pages) != expected_pages:
+            raise ValueError(
+                f"{len(tokens)} tokens require {expected_pages} pages, "
+                f"got {len(pages)}"
+            )
+
+        if not tokens:
+            return self.root, []
+
+        node = self.root
+        redundant_pages: list[int] = []
+        #avoid set now in while loop
+        now = time.monotonic()
+        token_offset = 0
+        page_offset = 0
+        while token_offset < len(tokens):
+            remaining_tokens = tokens[token_offset:]
+            remaining_pages = pages[page_offset:]
+            #take the first page of the remaining tokens to find the child node
+            page_key = self._edge_key(remaining_tokens)
+            child = node.children.get(page_key)
+            if child is None:
+                # No branch exists for the first remaining page, so the whole
+                # unbranched suffix can be represented by one compressed edge.
+                leaf = self._new_child(
+                    node,
+                    remaining_tokens,
+                    remaining_pages,
+                    now,
+                )
+                self.metrics.total_inserted_pages += len(remaining_pages)
+                return leaf, redundant_pages
+            #common prefix in a level of complete pages
+            shared_tokens = self._common_prefix_tokens(child.key, remaining_tokens)
+            if shared_tokens == 0:
+                #parent.children key is not same as child.key, which is a bug in the tree structure
+                raise RuntimeError("radix child index does not match its edge key")
+            shared_pages = shared_tokens // self.page_size
+
+            # The existing physical pages are canonical.  The caller continues
+            # to own only the different physical pages it supplied for the same
+            # logical token pages, and must return those redundant copies.
+            for canonical_page, supplied_page in zip(
+                child.pages[:shared_pages],
+                remaining_pages[:shared_pages],
+            ):
+            # child.pages               = [10, 11, 12]
+            # remaining_pages           = [20, 21, 22]
+            # shared_pages              = 2
+
+            # compare:
+            # canonical=10, supplied=20
+            # canonical=11, supplied=21
+                if canonical_page != supplied_page:
+                    redundant_pages.append(supplied_page)
+
+            token_offset += shared_tokens
+            page_offset += shared_pages
+            if shared_tokens < len(child.key):
+                # Keep the old node object as the old suffix.  Active requests
+                # may still hold it in request.cache_node, so replacing that
+                # object would silently detach their lock reference.
+                prefix = self._split_node(child, shared_tokens, now)
+                #for example:
+                #cache:[1,2,3,4,5,6] → [10,11,12]
+                #now insert [1,2,3,4] → [20,21]
+                #redundant_pages is [20,21]
+                if token_offset == len(tokens):
+                    return prefix, redundant_pages
+                #for example:
+                #cache:[1,2,3,4,5,6] → [10,11,12]
+                #now insert [1,2,3,4,5,6] → [20,21,22]
+                #redundant_pages is [20,21]
+                #      ├── [5,6]  → [12]
+                #       └── [9,10] → [22]
+                leaf = self._new_child(
+                    prefix,
+                    tokens[token_offset:],
+                    pages[page_offset:],
+                    now,
+                )
+                self.metrics.total_inserted_pages += len(pages) - page_offset
+                return leaf, redundant_pages
+            #shared_tokens == len(child.key)
+            #update the last_access timestamp for the child node since it was just accessed
+            child.last_access = now
+            node = child
+        return node, redundant_pages
 
     # ── Eviction ───────────────────────────────────────────────────────
 
