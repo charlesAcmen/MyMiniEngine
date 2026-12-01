@@ -261,7 +261,57 @@ class RadixCache:
         Return the number actually freed.  Bump
         ``metrics.total_evicted_pages``.  Never touch a locked node.
         """
-        raise NotImplementedError("TODO: walk leaves, free oldest until N freed")
+        if n_pages_needed < 0:
+            raise ValueError("n_pages_needed must be non-negative")
+        if n_pages_needed == 0:
+            return 0
+        # Build the local heap from one tree scan.  A physical page index is a
+        # stable unique tie-breaker between equal monotonic timestamps, so this
+        # CPU-only scheduler path needs no extra sequence number or node field.
+        candidates = [
+            #time, first page, node
+            (node.last_access, node.pages[0], node)
+            for node in self._walk_nodes()
+            #leaf nodes only, and not locked
+            if not node.children and node.ref_count == 0
+        ]
+        #min-heap by last_access, then by first page index
+        heapq.heapify(candidates)
+
+        freed = 0
+        while freed < n_pages_needed and candidates:
+            _last_access, _tie_break_page, victim = heapq.heappop(candidates)
+            parent = victim.parent
+            if parent is None:
+                raise RuntimeError("radix root cannot be an eviction victim")
+            page_key = self._edge_key(victim.key)
+            if parent.children.get(page_key) is not victim:
+                raise RuntimeError("radix-cache parent/child metadata is inconsistent")
+            #delete metadata first ,then pages,avoiding pages being allocated during tree modification
+            del parent.children[page_key]
+            self.pool.free(victim.pages)
+            freed += len(victim.pages)
+
+            # Removing the final child exposes its parent as a new leaf.  Push
+            # it into the same heap so a deep path can be peeled without ever
+            # rescanning the full tree.  One compressed victim may intentionally
+            # free more pages than requested; evict() promises "at least" and
+            # the extra headroom avoids immediate allocator pressure.
+            if (
+                #root cannot be evicted
+                parent is not self.root
+                #leaf node only
+                and not parent.children
+                #not locked
+                and parent.ref_count == 0
+            ):
+                heapq.heappush(
+                    candidates,
+                    (parent.last_access, parent.pages[0], parent),
+                )
+
+        self.metrics.total_evicted_pages += freed
+        return freed
 
     # ── Maintenance ────────────────────────────────────────────────────
 
