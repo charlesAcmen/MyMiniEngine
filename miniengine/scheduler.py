@@ -399,11 +399,8 @@ class Scheduler(Generic[AdmissionT]):
         # M2 baseline: the original single-shot packed-prefill path.
         finished: list[Request] = []
         prefill_batch: list[Request] = []
-        pool = self.engine.kv_pool
-        if pool is None:
-            raise RuntimeError("paged scheduler requires Engine(mode='paged')")
+        prefill_admissions: list[AdmissionT] = []
 
-        available_pages = pool.num_free
         available_slots = self.config.max_running - len(self.decode_ready)
 
         # Stop at the first request that does not fit to preserve strict FCFS.
@@ -411,25 +408,34 @@ class Scheduler(Generic[AdmissionT]):
         with self._lock:
             for _ in range(min(available_slots, len(self.waiting))):
                 request = self.waiting[0]
-                pages_needed = pool.pages_needed(request.num_input_tokens)
-                if pages_needed > available_pages:
+                # A retracted request waits until the surviving active set
+                # drains. Immediate re-admission can consume the pages just
+                # reclaimed and reproduce the same decode deadlock.
+                if request.retraction_count and self.decode_ready:
                     break
+                admission = self.engine.try_prepare_paged_prefill(
+                    request,
+                    prefill_admissions,
+                )
+                if admission is None:
+                    break
+                prefill_admissions.append(admission)
                 prefill_batch.append(self.waiting.popleft())
-                available_pages -= pages_needed
 
         if prefill_batch:
             for request in prefill_batch:
                 request.status = RequestStatus.RUNNING
             try:
-                #packed prefill
-                token_ids = self.engine.prefill_batch(prefill_batch)
+                token_ids = self.engine.execute_paged_prefill(
+                    prefill_admissions
+                )
             except Exception:
-                # Engine rolls back page ownership. Restore FCFS queue order so
-                # a transient kernel failure does not silently lose requests.
+                # Engine owns resource rollback. Scheduler restores only queue
+                # order and request lifecycle after a transient prefill error.
                 with self._lock:
                     for request in reversed(prefill_batch):
+                        self._enqueue_waiting_request(request, front=True)
                         request.status = RequestStatus.WAITING
-                        self.waiting.appendleft(request)
                 raise
 
             if len(token_ids) != len(prefill_batch):
