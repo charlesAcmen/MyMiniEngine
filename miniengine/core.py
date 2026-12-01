@@ -118,3 +118,4 @@ class TokenOutput:
     token_id: int
     finished: bool
     error: str | None = None
+    error_code: str | None = None
