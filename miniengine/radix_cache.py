@@ -85,8 +85,15 @@ class MatchResult:
 
     ``matched_tokens`` is page-aligned (multiple of ``page_size``);
     ``matched_pages`` carries the KV pages for those tokens.
-    ``last_node`` is the deepest node the walk reached — callers lock it
-    (``inc_lock_ref``) for the lifetime of the borrowing request.
+    ``last_node`` identifies the final node reached; lookup itself acquires
+    no lock. With ``split_at_match=True``, a partial compressed edge is split
+    so this node ends exactly at the matched prefix. Engine uses that mode
+    before ``inc_lock_ref``: the new borrower pins only its matched path,
+    leaving the unused suffix evictable unless another borrower pins it.
+
+    The default ``split_at_match=False`` leaves the tree unchanged. Its
+    ``last_node`` can extend beyond the returned pages; explicitly locking
+    that node would also pin the unmatched remainder of its compressed edge.
     """
 
     matched_pages: list[int] = field(default_factory=list)
@@ -127,13 +134,88 @@ class RadixCache:
 
     # ── Lookup ─────────────────────────────────────────────────────────
 
-    def match_prefix(self, tokens: list[int]) -> MatchResult:
+    def match_prefix(
+        self,
+        tokens: list[int],
+        max_match_tokens: int | None = None,
+        *,
+        #pass by name
+        #update LRU and metrics by default
+        record_metrics: bool = True,
+        split_at_match: bool = False,
+    ) -> MatchResult:
         """Find the longest page-aligned prefix of ``tokens`` in the tree.
 
         Update ``metrics.total_lookups`` / ``total_query_tokens`` /
-        ``total_hit_tokens`` so the perf counters are accurate.
+        ``total_hit_tokens`` so the perf counters are accurate. Borrowers set
+        ``split_at_match`` to end the returned node exactly at the match;
+        locking that node then leaves the unused suffix evictable. Ordinary
+        diagnostic lookups retain the original non-splitting behavior.
         """
-        raise NotImplementedError("TODO: walk the tree page by page")
+        aligned_tokens = len(tokens) - len(tokens) % self.page_size
+        if max_match_tokens is not None:
+            if max_match_tokens < 0:
+                raise ValueError("max_match_tokens must be non-negative")
+            aligned_limit = max_match_tokens - max_match_tokens % self.page_size
+            aligned_tokens = min(aligned_tokens, aligned_limit)
+
+        node = self.root
+        last_node: RadixNode | None = None
+        matched_pages: list[int] = []
+        matched_tokens = 0
+        while matched_tokens < aligned_tokens:
+            page_key = self._edge_key(tokens[matched_tokens:aligned_tokens])
+            child = node.children.get(page_key)
+            if child is None:
+                #cache miss
+                break
+
+            # A compressed edge may be longer than the remaining lookup limit
+            # or may diverge after several whole pages.  Never return a page
+            # whose complete token key was not compared successfully.
+            shared_tokens = self._common_prefix_tokens(
+                child.key,
+                tokens[matched_tokens:aligned_tokens],
+            )
+            if shared_tokens == 0:
+                # parent.children key is not same as child.key, which is a bug in the tree structure
+                raise RuntimeError("radix child index does not match its edge key")
+            shared_pages = shared_tokens // self.page_size
+            matched_pages.extend(child.pages[:shared_pages])
+            matched_tokens += shared_tokens
+            last_node = child
+            if shared_tokens < len(child.key):
+                #divergence inside edge
+                if split_at_match:
+                    #borrowing request wants to pin only the matched prefix, so split the edge
+                    # Keep the suffix object (and any existing borrowers' pins)
+                    # intact. The new prefix inherits its old lock references.
+                    last_node = self._split_node(
+                        child, shared_tokens, child.last_access
+                    )
+                break
+            node = child
+
+        result = MatchResult(
+            matched_pages=matched_pages,
+            matched_tokens=matched_tokens,
+            last_node=last_node,
+        )
+        if record_metrics:
+            self.record_match(len(tokens), result)
+        return result
+
+    def record_match(self, query_tokens: int, result: MatchResult) -> None:
+        """Publish one admitted lookup and refresh its matched path's LRU."""
+        self.metrics.total_lookups += 1
+        self.metrics.total_query_tokens += query_tokens
+        self.metrics.total_hit_tokens += result.matched_tokens
+        now = time.monotonic()
+        node = result.last_node
+        while node is not None:
+            # Refresh the LRU timestamp for every node on the path to root
+            node.last_access = now
+            node = node.parent
 
     # ── Lock ref counting (sglang-style) ───────────────────────────────
 
