@@ -2,9 +2,10 @@
 
 Stores already-computed KV pages keyed by token prefix so a new request whose
 prompt starts with a cached prefix can reuse those pages instead of
-recomputing them. The implementation uses one trie node per complete token
-page. Divergence inside a page therefore creates two page-key children rather
-than unsafe partial-page sharing or page-internal copy-on-write.
+recomputing them. The implementation compresses each unbranched run of complete
+token pages into one radix edge. Divergence inside a page therefore creates two
+page-key children rather than unsafe partial-page sharing or page-internal
+copy-on-write.
 
 The data structure is a radix tree whose nodes own KV pages from the
 ``KVMemoryPool``.  Pages held by the cache are *not* in the pool's free list;
@@ -18,6 +19,7 @@ observability hooks light up.
 
 from __future__ import annotations
 
+import heapq
 import logging
 import time
 from dataclasses import dataclass, field
@@ -98,8 +100,8 @@ class RadixCache:
     Required behaviours (see milestone 3 doc):
       * page-aligned matching — never return a partial-page result
       * LRU eviction of unlocked subtrees
-      * eviction-on-allocate: ``KVMemoryPool.allocate`` should call
-        ``cache.evict(n)`` when the free list is short
+      * eviction-on-allocate: Engine wires cache eviction into the pool's
+        generic page-reclaimer hook
       * ``inc_lock_ref`` / ``dec_lock_ref`` protect in-flight requests
         (same names as sglang's radix cache).
     """
@@ -113,11 +115,15 @@ class RadixCache:
     @property
     def num_cached_pages(self) -> int:
         """Total pages currently held by the tree."""
-        raise NotImplementedError("TODO: track and report")
+        return sum(len(node.pages) for node in self._walk_nodes())
 
     def num_evictable_pages(self) -> int:
         """Pages that an LRU sweep could free right now."""
-        raise NotImplementedError("TODO: walk the tree, count unlocked pages")
+        return sum(
+            len(node.pages)
+            for node in self._walk_nodes()
+            if node.ref_count == 0
+        )
 
     # ── Lookup ─────────────────────────────────────────────────────────
 
