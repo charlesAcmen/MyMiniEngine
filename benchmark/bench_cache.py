@@ -171,6 +171,11 @@ async def stream_chat(
             if "usage" in data:
                 usage = data["usage"]
             choice = data["choices"][0]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise RuntimeError(
+                    "cache benchmark request failed: "
+                    "Malformed SSE payload: missing choices[0]"
+                ) from exc
             if choice.get("finish_reason") is not None:
                 finish_reason = str(choice["finish_reason"])
             delta = choice.get("delta", {})
