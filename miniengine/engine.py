@@ -17,12 +17,18 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer
 
+from miniengine.chat_tokenization import (
+    IncrementalDecoder,
+    create_incremental_decoder,
+    decode_token_ids,
+    tokenize_chat_messages,
+)
 from miniengine.compilation import build_paged_decode_ops
 from miniengine.config import EngineConfig, SamplingConfig
 from miniengine.core import Request, RequestTooLargeError
@@ -229,19 +235,8 @@ class Engine:
     # ── Tokenization ────────────────────────────────────────────────────
 
     def tokenize_messages(self, messages: list[dict[str, str]]) -> list[int]:
-        """Apply the model's chat template and tokenize into ids."""
-        kwargs: dict[str, Any] = dict(
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        # Qwen3 models support enable_thinking; silently ignore if unsupported
-        try:
-            text = self.tokenizer.apply_chat_template(
-                messages, enable_thinking=False, **kwargs
-            )
-        except TypeError:
-            text = self.tokenizer.apply_chat_template(messages, **kwargs)
-        return self.tokenizer.encode(text, add_special_tokens=False)
+        """Delegate chat-template policy to the tokenizer adapter module."""
+        return tokenize_chat_messages(self.tokenizer, messages)
 
     def validate_request_capacity(self, request: Request) -> None:
         """Reject a prompt that cannot fit even in an otherwise empty backend."""
@@ -252,7 +247,11 @@ class Engine:
         required_pages = self.kv_pool.pages_needed(request.num_input_tokens)
         if required_pages > self.kv_pool.num_usable:
             raise RequestTooLargeError(required_pages, self.kv_pool.num_usable)
-        
+
+    def decode_tokens(self, token_ids: list[int]) -> str:
+            """Decode one complete generated sequence into user-visible text."""
+        return decode_token_ids(self.tokenizer, token_ids)
+    
     def prefix_cache_stats(self) -> PrefixCacheStats | None:
             """Return a transport-neutral cache snapshot for observability."""
             if self.radix_cache is None:
