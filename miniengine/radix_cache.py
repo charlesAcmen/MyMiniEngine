@@ -133,11 +133,19 @@ class RadixCache:
 
     def inc_lock_ref(self, node: RadixNode | None) -> None:
         """Lock ``node`` (and the path to root) against eviction."""
-        raise NotImplementedError("TODO: increment ref_count along the path")
+        while node is not None:
+            node.ref_count += 1
+            node = node.parent
 
     def dec_lock_ref(self, node: RadixNode | None) -> None:
         """Release a lock.  Refresh ``last_access`` while walking."""
-        raise NotImplementedError("TODO: decrement ref_count along the path")
+        now = time.monotonic()
+        while node is not None:
+            if node.ref_count <= 0:
+                raise RuntimeError("radix-cache lock reference underflow")
+            node.ref_count -= 1
+            node.last_access = now
+            node = node.parent
 
     # ── Insertion ──────────────────────────────────────────────────────
 
