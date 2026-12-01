@@ -112,11 +112,35 @@ class RotaryEmbedding(nn.Module):
 
     def __init__(self, head_dim: int, theta: float = 10000.0):
         super().__init__()
+        self.head_dim = head_dim
+        self.theta = theta
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self._cos: torch.Tensor | None = None
         self._sin: torch.Tensor | None = None
         self._cached_len: int = 0
+
+    def _build_cache(self, length: int) -> None:
+        """Compute positions and frequencies in FP32 before storing model-dtype tables."""
+        # model.to(dtype=...) also casts inv_freq. Casting it back to FP32
+        # cannot recover lost precision, so rebuild from the original scalars.
+        inv_freq = 1.0 / (
+            self.theta ** (
+                torch.arange(
+                    0, self.head_dim, 2, device=self.inv_freq.device,
+                    dtype=torch.float32,
+                ) / self.head_dim
+            )
+        )
+        positions = torch.arange(
+            length, device=self.inv_freq.device, dtype=torch.float32
+        )
+        freqs = torch.outer(positions, inv_freq)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        # Attention and KV writes still consume the configured model dtype.
+        self._cos = emb.cos().to(dtype=self.inv_freq.dtype)
+        self._sin = emb.sin().to(dtype=self.inv_freq.dtype)
+        self._cached_len = length
 
     @torch.no_grad()
     def forward(
@@ -136,14 +160,16 @@ class RotaryEmbedding(nn.Module):
         """
         if self._cos is None or required_cache_len > self._cached_len:
             length = max(required_cache_len, self._cached_len * 2, 256)
-            t = torch.arange(length, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
-            freqs = torch.outer(t, self.inv_freq)  # (length, head_dim/2)
+            # M2 reference: constructing positions in the model dtype loses
+            # adjacent positions (e.g. BF16 256/257 both become 256).
+            # t = torch.arange(length, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
+            # freqs = torch.outer(t, self.inv_freq)  # (length, head_dim/2)
             # Duplicate each frequency block for split-half RoPE:
             # [theta_0, ..., theta_n, theta_0, ..., theta_n].
-            emb = torch.cat([freqs, freqs], dim=-1)  # (length, head_dim)
-            self._cos = emb.cos()
-            self._sin = emb.sin()
-            self._cached_len = length
+            # emb = torch.cat([freqs, freqs], dim=-1)  # (length, head_dim)
+            # self._cos = emb.cos()
+            # self._sin = emb.sin()
+            self._build_cache(length)
 
         # Index into cache: (batch, seq_len, head_dim) → add head dim
         cos = self._cos[position_ids].unsqueeze(2)  # (batch, seq_len, 1, head_dim)
