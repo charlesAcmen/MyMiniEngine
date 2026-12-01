@@ -119,6 +119,40 @@ python -m benchmark.bench_serving --model models/Qwen3-0.6B \
 
 **Reports per concurrency level:** TTFT p50/p99, completion latency p50/p99, TPOT p50/p99, generation throughput (tok/s). Completion-token metrics come from the server's final `usage.completion_tokens`, not decoded text chunks.
 
+The comma-separated concurrency sweep reuses one server process. That is useful
+for ordinary serving curves, but earlier levels may warm the radix cache. For a
+Part-B cache-on/off comparison, pass one concurrency at a time or use the
+fresh-server trial runner below.
+
+### Prefix-cache benchmark (`bench_cache.py`)
+
+The multiturn workload precomputes every `(session_id, turn)` question before
+starting async workers. Its default synthetic system prompt is long enough to
+publish at least one complete 256-token page with the local Qwen3 tokenizer.
+
+Generate one canonical history fixture against a greedy cache-disabled server:
+
+```bash
+python -m benchmark.bench_cache --workload multiturn \
+  --num-sessions 16 --turns-per-session 5 --concurrency 4 \
+  --multiturn-fixture-out outputs/m3-part-b/multiturn-fixture.json
+```
+
+Then run one excluded warm-up and three measured cache-on/cache-off trials. The
+runner restarts the server for every mode/trial and accepts exactly one
+concurrency, preventing both cross-concurrency and cross-trial cache warming:
+
+```bash
+python -m benchmark.run_cache_trials \
+  --model models/Qwen3-0.6B --workload multiturn --concurrency 4 \
+  --fixture outputs/m3-part-b/multiturn-fixture.json \
+  --output-dir outputs/m3-part-b/c4
+```
+
+Run the same command separately for concurrency 1 and 16. Each output directory
+contains the excluded warm-up logs, three measured JSON artifacts per mode, and
+a `summary.json` containing measured-run medians.
+
 ### Accuracy Benchmark (`bench_accuracy.py`)
 
 Evaluates model correctness on MMLU (multiple choice) or GSM8K (math).
