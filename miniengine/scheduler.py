@@ -30,6 +30,7 @@ from miniengine.core import (
     KVPoolExhaustedError,
     Request,
     RequestStatus,
+    RequestTooLargeError,
     TokenOutput,
 )
 
@@ -142,6 +143,19 @@ class Scheduler(Generic[AdmissionT]):
                 len(self.waiting),
             )
             self._work_available.notify()
+
+    def _enqueue_waiting_request(self, request: Request, *, front: bool = False) -> None:
+        """Apply one hard-capacity gate to every enqueue; caller holds _lock.
+
+        First admission manages registry insertion; internal requeues retain
+        the existing registry entry and may preserve FCFS priority at the head.
+        """
+        self.engine.validate_request_capacity(request)
+        if front:
+            self.waiting.appendleft(request)
+        else:
+            self.waiting.append(request)
+
     #HTTP thread send cancel request,rather clearup directly
     def cancel_request(self, request_id: str) -> bool:
         """Queue cancellation without releasing engine resources off-thread."""
@@ -531,16 +545,27 @@ class Scheduler(Generic[AdmissionT]):
                 request.arrival_time,
             ),
         )
-        self.engine.prepare_retracted_request(victim)
-        #RUNNING -> WAITING
-        victim.status = RequestStatus.WAITING
-
-        #sync with queue statusd
-        self.decode_ready = [
-            request for request in self.decode_ready if request is not victim
-        ]
-        with self._lock:
-            self.waiting.appendleft(victim)
+        try:
+            # Engine validates the projected replay before releasing KV state.
+            self.engine.prepare_retracted_request(victim)
+            with self._lock:
+                # The actual enqueue must also pass the shared gate. Keep the
+                # existing registry entry: external add_request would reject
+                # this already-registered ID as a duplicate.
+                self._enqueue_waiting_request(victim, front=True)
+                #RUNNING -> WAITING
+                victim.status = RequestStatus.WAITING
+                self.decode_ready = [
+                    request for request in self.decode_ready if request is not victim
+                ]
+        except RequestTooLargeError as capacity_error:
+            logger.warning(
+                "Cannot retract request %s: replay cannot fit (%s)",
+                victim.request_id,
+                capacity_error,
+            )
+            # step_paged uses the existing per-request capacity failure path.
+            return False
         self.total_retracted += 1
         # Example message body:
         # Retracted request req-b after KV pool exhausted: requested 1, have 0
