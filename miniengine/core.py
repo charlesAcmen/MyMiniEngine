@@ -81,6 +81,12 @@ class Request:
     page_table: list[int] = field(default_factory=list)
     kv_seq_len: int = 0
 
+    # M3 prefix-cache borrowing. The prefix pages remain cache-owned while
+    # this request pins ``cache_node``; only pages after this count are private.
+    cache_hit_tokens: int = 0
+    cache_borrowed_pages: int = 0
+    cache_node: Any = None
+
     # Streaming output channel — scheduler pushes, server consumes
     token_queue: queue.Queue = field(default_factory=queue.Queue)
 
