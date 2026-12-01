@@ -142,8 +142,32 @@ async def stream_chat(
                 break
             try:
                 data = json.loads(body)
-            except json.JSONDecodeError:
-                continue
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    "cache benchmark request failed: "
+                    f"Malformed SSE JSON: {exc.msg}"
+                ) from exc
+            if "error" in data:
+                error = data["error"]
+                if isinstance(error, dict):
+                    message = error.get("message")
+                    if message is None:
+                        message = json.dumps(
+                            error, ensure_ascii=False, sort_keys=True
+                        )
+                    metadata = " ".join(
+                        f"{field}={error[field]!r}"
+                        for field in ("code", "type", "request_id")
+                        if error.get(field) is not None
+                    )
+                else:
+                    message = error
+                    metadata = ""
+                metadata_suffix = f" ({metadata})" if metadata else ""
+                raise RuntimeError(
+                    "cache benchmark request failed: "
+                    f"SSE server error: {message}{metadata_suffix}"
+                )
             if "usage" in data:
                 usage = data["usage"]
             choice = data["choices"][0]
