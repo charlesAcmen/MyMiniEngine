@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import json
 import random
 import statistics
@@ -170,7 +171,8 @@ async def stream_chat(
                 )
             if "usage" in data:
                 usage = data["usage"]
-            choice = data["choices"][0]
+            try:
+                choice = data["choices"][0]
             except (KeyError, IndexError, TypeError) as exc:
                 raise RuntimeError(
                     "cache benchmark request failed: "
@@ -343,7 +345,7 @@ USER_TURNS = [
 ]
 
 
-def session_system_prompt(session_id: int) -> str:
+def session_system_prompt(session_id: int, repeats: int = 12) -> str:
     """A per-session system prompt that's long enough to fill a page.
 
     Includes the session id so each session has a unique prefix and
@@ -352,7 +354,159 @@ def session_system_prompt(session_id: int) -> str:
     return (
         f"You are a helpful encyclopedic assistant.  Session {session_id}. "
         f"Be concise.  Answer the user's question directly and stop. "
-    ) * 4  # ~80–110 tokens at the Qwen3 tokenizer
+    ) * repeats
+
+
+def build_multiturn_question_matrix(
+    num_sessions: int,
+    turns_per_session: int,
+    seed: int,
+) -> list[list[str]]:
+    """Choose every question before async scheduling starts.
+
+    Worker completion order must never consume or advance benchmark randomness.
+    The nested list is indexed only by ``[session_id][turn]`` and is therefore
+    identical at concurrency 1, 4, or 16 for one seed.
+    """
+    rng = random.Random(seed)
+    return [
+        [
+            USER_TURNS[(rng.randrange(len(USER_TURNS)) + turn) % len(USER_TURNS)]
+            for turn in range(turns_per_session)
+        ]
+        for _session_id in range(num_sessions)
+    ]
+
+
+def common_prefix_length(left: list[int], right: list[int]) -> int:
+    """Return the exact token prefix shared by two sequences."""
+    for index, (left_id, right_id) in enumerate(zip(left, right)):
+        if left_id != right_id:
+            return index
+    return min(len(left), len(right))
+
+
+def validate_committed_history_prefix(
+    previous_prompt_ids: list[int],
+    previous_output_ids: list[int],
+    previous_kv_seq_len: int,
+    next_prompt_ids: list[int],
+) -> None:
+    """Require the next turn to preserve every token committed into KV.
+
+    The final sampled output token is commonly not committed yet, so derive the
+    reusable output count from ``kv_seq_len`` instead of assuming all generated
+    tokens belong to the cached key.
+    """
+    processed_outputs = previous_kv_seq_len - len(previous_prompt_ids)
+    if not 0 <= processed_outputs <= len(previous_output_ids):
+        raise ValueError(
+            "kv_seq_len implies an invalid number of committed output tokens: "
+            f"{processed_outputs}"
+        )
+    expected = previous_prompt_ids + previous_output_ids[:processed_outputs]
+    shared = common_prefix_length(expected, next_prompt_ids)
+    if shared != len(expected):
+        expected_id = expected[shared]
+        actual_id = (
+            next_prompt_ids[shared] if shared < len(next_prompt_ids) else None
+        )
+        start = max(0, shared - 4)
+        end = shared + 5
+        raise AssertionError(
+            "multiturn token history diverged at index "
+            f"{shared}: expected token {expected_id}, got {actual_id}; "
+            f"expected context={expected[start:end]}, "
+            f"actual context={next_prompt_ids[start:end]}"
+        )
+
+
+def build_multiturn_fixture(
+    samples: list[Sample],
+    question_matrix: list[list[str]],
+    seed: int,
+    system_prompt_repeats: int,
+) -> dict:
+    """Serialize one canonical conversation history for later A/B replay."""
+    by_key = {(sample.session_id, sample.turn): sample for sample in samples}
+    sessions = []
+    for session_id, questions in enumerate(question_matrix):
+        turns = []
+        for turn, question in enumerate(questions):
+            sample = by_key[(session_id, turn)]
+            turns.append(
+                {
+                    "user": question,
+                    "assistant": sample.output_text,
+                    "finish_reason": sample.finish_reason,
+                }
+            )
+        sessions.append({"session_id": session_id, "turns": turns})
+    return {
+        "schema_version": 1,
+        "seed": seed,
+        "system_prompt_repeats": system_prompt_repeats,
+        "num_sessions": len(question_matrix),
+        "turns_per_session": len(question_matrix[0]) if question_matrix else 0,
+        "sessions": sessions,
+    }
+
+
+def parse_multiturn_fixture(
+    payload: dict,
+    num_sessions: int,
+    turns_per_session: int,
+    system_prompt_repeats: int,
+) -> tuple[list[list[str]], list[list[str]]]:
+    """Validate a fixture and return its question and assistant matrices."""
+    if payload.get("schema_version") != 1:
+        raise ValueError("unsupported multiturn fixture schema")
+    expected = (num_sessions, turns_per_session, system_prompt_repeats)
+    actual = (
+        payload.get("num_sessions"),
+        payload.get("turns_per_session"),
+        payload.get("system_prompt_repeats"),
+    )
+    if actual != expected:
+        raise ValueError(
+            "multiturn fixture shape/config mismatch: "
+            f"expected {expected}, got {actual}"
+        )
+    sessions = payload.get("sessions")
+    if not isinstance(sessions, list) or len(sessions) != num_sessions:
+        raise ValueError("multiturn fixture has invalid sessions")
+
+    questions: list[list[str]] = []
+    assistants: list[list[str]] = []
+    for session_id, session in enumerate(sessions):
+        if session.get("session_id") != session_id:
+            raise ValueError("multiturn fixture session ids must be contiguous")
+        turns = session.get("turns")
+        if not isinstance(turns, list) or len(turns) != turns_per_session:
+            raise ValueError("multiturn fixture has invalid turn count")
+        session_questions: list[str] = []
+        session_assistants: list[str] = []
+        for turn in turns:
+            user = turn.get("user")
+            assistant = turn.get("assistant")
+            if not isinstance(user, str) or not isinstance(assistant, str):
+                raise ValueError("fixture user/assistant content must be strings")
+            session_questions.append(user)
+            session_assistants.append(assistant)
+        questions.append(session_questions)
+        assistants.append(session_assistants)
+    return questions, assistants
+
+
+def write_multiturn_fixture(path: Path, payload: dict) -> None:
+    """Write one complete fixture atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
 
 
 async def workload_multiturn(
@@ -361,6 +515,9 @@ async def workload_multiturn(
     turns_per_session: int,
     concurrency: int,
     max_tokens: int,
+    question_matrix: list[list[str]],
+    system_prompt_repeats: int = 12,
+    assistant_history: list[list[str]] | None = None,
 ) -> list[Sample]:
     """N sessions of M turns each.  Sessions run concurrently; turns
     within a session are sequential because turn k's prompt embeds the
@@ -370,8 +527,6 @@ async def workload_multiturn(
     for sid in range(num_sessions):
         queue.put_nowait(sid)
     samples: list[Sample] = []
-    rng = random.Random(42)
-
     async def session_runner(session):
         while True:
             try:
@@ -379,15 +534,15 @@ async def workload_multiturn(
             except asyncio.QueueEmpty:
                 return
             messages: list[dict] = [
-                {"role": "system", "content": session_system_prompt(sid)}
+                {
+                    "role": "system",
+                    "content": session_system_prompt(sid, system_prompt_repeats),
+                }
             ]
             for turn in range(turns_per_session):
-                # Pick a varied but reproducible question.
-                user_msg = USER_TURNS[
-                    (rng.randrange(len(USER_TURNS)) + turn) % len(USER_TURNS)
-                ]
+                user_msg = question_matrix[sid][turn]
                 messages.append({"role": "user", "content": user_msg})
-                text, usage, t_start, t_first, t_end = await stream_chat(
+                text, usage, t_start, t_first, t_end, finish_reason = await stream_chat(
                     session, base_url, messages, max_tokens
                 )
                 samples.append(
@@ -401,12 +556,24 @@ async def workload_multiturn(
                         start_time=t_start,
                         first_token_time=t_first,
                         end_time=t_end,
+                        prompt_preview=user_msg,
+                        output_text=text,
+                        finish_reason=finish_reason,
+                        expected_output_text=(
+                            assistant_history[sid][turn]
+                            if assistant_history is not None
+                            else None
+                        ),
                     )
                 )
-                # Feed the assistant response into the conversation so
-                # turn k+1's prompt embeds it — this is the lever that
-                # makes prefix cache hits accumulate across turns.
-                messages.append({"role": "assistant", "content": text})
+                # A/B replay uses the canonical fixture answer even when this
+                # run's diagnostic output differs, keeping later prompts equal.
+                history_text = (
+                    assistant_history[sid][turn]
+                    if assistant_history is not None
+                    else text
+                )
+                messages.append({"role": "assistant", "content": history_text})
 
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=300),
@@ -426,6 +593,74 @@ def percentile(xs: list[float], p: float) -> float:
         return float("nan")
     xs = sorted(xs)
     return xs[min(int(p * len(xs)), len(xs) - 1)]
+
+
+def build_json_report(
+    samples: list[Sample],
+    workload: str,
+    wall_time: float,
+    parameters: dict,
+) -> dict:
+    """Serialize one cache trial for repeated-run aggregation."""
+    total_prompt = sum(sample.prompt_tokens for sample in samples)
+    total_hit = sum(sample.cache_hit_tokens for sample in samples)
+    total_generated = sum(sample.completion_tokens for sample in samples)
+    ttfts = [sample.ttft for sample in samples]
+    latencies = [sample.latency for sample in samples]
+    fixture_samples = [
+        sample for sample in samples if sample.matches_fixture is not None
+    ]
+
+    per_turn = {}
+    if workload == "multiturn":
+        for turn in sorted({sample.turn for sample in samples}):
+            turn_samples = [sample for sample in samples if sample.turn == turn]
+            prompt_tokens = sum(sample.prompt_tokens for sample in turn_samples)
+            hit_tokens = sum(sample.cache_hit_tokens for sample in turn_samples)
+            per_turn[str(turn)] = {
+                "requests": len(turn_samples),
+                "prompt_tokens": prompt_tokens,
+                "cache_hit_tokens": hit_tokens,
+                "cache_hit_rate": hit_tokens / max(1, prompt_tokens),
+                "ttft_p50_ms": statistics.median(
+                    [sample.ttft for sample in turn_samples]
+                ) * 1000,
+            }
+
+    return {
+        "schema_version": 1,
+        "benchmark": "cache",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "parameters": parameters,
+        "summary": {
+            "requests": len(samples),
+            "wall_time_seconds": wall_time,
+            "throughput_requests_per_second": len(samples) / wall_time,
+            "generation_tokens_per_second": total_generated / wall_time,
+            "ttft_p50_ms": statistics.median(ttfts) * 1000,
+            "ttft_p99_ms": percentile(ttfts, 0.99) * 1000,
+            "latency_p50_ms": statistics.median(latencies) * 1000,
+            "latency_p99_ms": percentile(latencies, 0.99) * 1000,
+            "prompt_tokens": total_prompt,
+            "cache_hit_tokens": total_hit,
+            "cache_hit_rate": total_hit / max(1, total_prompt),
+            "fixture_output_differences": sum(
+                sample.matches_fixture is False for sample in fixture_samples
+            ),
+        },
+        "per_turn": per_turn,
+    }
+
+
+def write_json_report(path: Path, report_payload: dict) -> None:
+    """Write a complete trial artifact atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(report_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
 
 
 def report(
@@ -475,6 +710,17 @@ def report(
             print(
                 f"    {turn:>4}  {len(ss):>3}  {tp:>10}  {th:>9}  "
                 f"{100 * th / max(1, tp):>7.1f}%  {mid_ttft*1000:>7.0f} ms"
+            )
+        fixture_samples = [
+            sample for sample in samples if sample.matches_fixture is not None
+        ]
+        if fixture_samples:
+            mismatches = sum(
+                sample.matches_fixture is False for sample in fixture_samples
+            )
+            print(
+                f"\n  Fixture output differences: {mismatches}/"
+                f"{len(fixture_samples)} (diagnostic only)"
             )
 
     if workload == "shared":
@@ -621,13 +867,42 @@ def main() -> None:
     )
     # multiturn-specific
     p.add_argument("--num-sessions", type=positive_int, default=16)
+    p.add_argument("--turns-per-session", type=positive_int, default=5)
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Seed used before dispatch to precompute every session/turn question.",
+    )
+    p.add_argument(
+        "--multiturn-system-prompt-repeats",
+        type=positive_int,
+        default=12,
+        help="Repeat count for the per-session system prompt (12 is >256 "
+        "tokens with the local Qwen3 tokenizer).",
+    )
+    fixture_group = p.add_mutually_exclusive_group()
+    fixture_group.add_argument(
+        "--multiturn-fixture-in",
+        type=Path,
+        help="Replay fixed user/assistant histories from this JSON fixture.",
+    )
+    fixture_group.add_argument(
+        "--multiturn-fixture-out",
+        type=Path,
+        help="Write this run's completed histories as a canonical JSON fixture.",
+    )
+    p.add_argument(
+        "--output-json",
+        type=Path,
+        help="Optional structured result path for repeated-trial aggregation.",
+    )
     p.add_argument(
         "--show-samples",
         type=non_negative_int,
         default=3,
-        help="Print up to N bounded conversation previews after timing (0 disables)",
+        help="Number of diagnostic prompt/output samples to print (0 disables them).",
     )
-    p.add_argument("--turns-per-session", type=positive_int, default=5)
     args = p.parse_args()
 
     print(f"  Server      : {args.base_url}")
@@ -640,6 +915,8 @@ def main() -> None:
     else:  # multiturn
         print(f"  Sessions    : {args.num_sessions}")
         print(f"  Turns       : {args.turns_per_session}")
+        print(f"  Seed        : {args.seed}")
+        print(f"  Sys repeats : {args.multiturn_system_prompt_repeats}")
     print(f"  Concurrency : {args.concurrency}")
     print(f"  Max tokens  : {args.max_tokens}")
 
@@ -662,6 +939,23 @@ def main() -> None:
         )
     else:  # multiturn
         group_labels = None
+        assistant_history = None
+        if args.multiturn_fixture_in is not None:
+            fixture_payload = json.loads(
+                args.multiturn_fixture_in.read_text(encoding="utf-8")
+            )
+            question_matrix, assistant_history = parse_multiturn_fixture(
+                fixture_payload,
+                args.num_sessions,
+                args.turns_per_session,
+                args.multiturn_system_prompt_repeats,
+            )
+        else:
+            question_matrix = build_multiturn_question_matrix(
+                args.num_sessions,
+                args.turns_per_session,
+                args.seed,
+            )
         samples = asyncio.run(
             workload_multiturn(
                 args.base_url,
@@ -669,10 +963,49 @@ def main() -> None:
                 args.turns_per_session,
                 args.concurrency,
                 args.max_tokens,
+                question_matrix,
+                args.multiturn_system_prompt_repeats,
+                assistant_history,
             )
         )
+        if args.multiturn_fixture_out is not None:
+            write_multiturn_fixture(
+                args.multiturn_fixture_out,
+                build_multiturn_fixture(
+                    samples,
+                    question_matrix,
+                    args.seed,
+                    args.multiturn_system_prompt_repeats,
+                ),
+            )
     wall_time = time.perf_counter() - t0
-    report(samples, args.workload, wall_time, group_labels)
+    report(samples, args.workload, wall_time, group_labels, args.show_samples)
+    if args.output_json is not None:
+        parameters = {
+            "base_url": args.base_url,
+            "workload": args.workload,
+            "concurrency": args.concurrency,
+            "max_tokens": args.max_tokens,
+            "num_groups": args.num_groups,
+            "questions_per_group": args.questions_per_group,
+            "shared_prefix_len": args.shared_prefix_len,
+            "question_len": args.question_len,
+            "num_sessions": args.num_sessions,
+            "turns_per_session": args.turns_per_session,
+            "seed": args.seed,
+            "multiturn_system_prompt_repeats": (
+                args.multiturn_system_prompt_repeats
+            ),
+            "multiturn_fixture_in": (
+                str(args.multiturn_fixture_in)
+                if args.multiturn_fixture_in is not None
+                else None
+            ),
+        }
+        write_json_report(
+            args.output_json,
+            build_json_report(samples, args.workload, wall_time, parameters),
+        )
 
 
 if __name__ == "__main__":
