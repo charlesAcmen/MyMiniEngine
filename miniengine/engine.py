@@ -178,14 +178,17 @@ class Engine:
         self.prefill_batch: Callable[[list[Request]], list[int]]
         self.decode_batch: Callable[[list[Request]], list[int]]
         self.release_request: Callable[[Request], None]
+        self.finish_request: Callable[[Request], None]
         if self.mode == "paged":
             self.prefill_batch = self.paged_prefill
             self.decode_batch = self.paged_decode
             self.release_request = self._release_paged_request
+            self.finish_request = self._finish_paged_request
         else:
             self.prefill_batch = self.batched_prefill
             self.decode_batch = self.batched_decode
             self.release_request = self._release_batched_request
+            self.finish_request = self._release_batched_request
 
         # ── Stop tokens ─────────────────────────────────────────────────
         self.stop_token_ids: set[int] = set()
