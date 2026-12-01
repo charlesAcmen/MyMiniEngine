@@ -284,7 +284,7 @@ class Engine:
             raise RequestTooLargeError(required_pages, self.kv_pool.num_usable)
 
     def decode_tokens(self, token_ids: list[int]) -> str:
-            """Decode one complete generated sequence into user-visible text."""
+        """Decode one complete generated sequence into user-visible text."""
         return decode_token_ids(self.tokenizer, token_ids)
     
     def prefix_cache_stats(self) -> PrefixCacheStats | None:
@@ -307,13 +307,136 @@ class Engine:
                 usable_pages=self.kv_pool.num_usable,
             )
     
-    def decode_tokens(self, token_ids: list[int]) -> str:
-        """Decode one complete generated sequence into user-visible text."""
-        return self.tokenizer.decode(
-            token_ids,
-            skip_special_tokens=True,
-            clean_up_tokenization_spaces=False,
+    def create_incremental_decoder(self) -> IncrementalDecoder:
+        """Create request-local Unicode-safe decoding state for HTTP streaming."""
+        return create_incremental_decoder(self.tokenizer)
+
+    def try_prepare_paged_prefill(
+        self,
+        request: Request,
+        prepared: list[PagedPrefillAdmission],
+    ) -> PagedPrefillAdmission | None:
+        """Prepare cache borrowing and report whether FCFS admission can fit.
+
+        The returned object is deliberately opaque to Scheduler: Engine owns
+        page arithmetic, reclaimability, prefix pins, and rollback semantics.
+        """
+        if self.mode != "paged" or self.kv_pool is None:
+            raise RuntimeError("paged prefill admission requires paged mode")
+        reserved_private_pages = sum(
+            admission._reserved_private_pages for admission in prepared
         )
+
+        if self.radix_cache is None:
+            private_pages = self.kv_pool.pages_needed(request.num_input_tokens)
+            if private_pages + reserved_private_pages > self.kv_pool.num_free:
+                return None
+            return PagedPrefillAdmission(request, private_pages)
+
+        suffix, match = self.prepare_prefix_cache_match(request)
+        # Example: the prompt needs 4 pages.
+        # The cache hits and lends 2 pages.
+        # private_pages = 4 - 2 = 2
+        private_pages = (
+            self.kv_pool.pages_needed(request.num_input_tokens)
+            - request.cache_borrowed_pages
+        )
+        #evictable_pages = free pages + pages that can be evicted from radix cache
+        reclaimable_pages = (
+            self.kv_pool.num_free + self.radix_cache.num_evictable_pages()
+        )
+        if private_pages + reserved_private_pages > reclaimable_pages:
+            #unpin,rollback req,do not free cache-owned pages
+            self.rollback_prefix_cache_match(request)
+            return None
+        return PagedPrefillAdmission(
+            _request=request,
+            _reserved_private_pages=private_pages,
+            _suffix=suffix,
+            _match=match,
+        )
+
+    def execute_paged_prefill(
+        self,
+        admissions: list[PagedPrefillAdmission],
+    ) -> list[int]:
+        """Execute one admitted paged batch and own all cache rollback details."""
+        if not admissions:
+            return []
+        requests = [admission._request for admission in admissions]
+
+        if self.radix_cache is None:
+            if any(
+                admission._suffix is not None or admission._match is not None
+                for admission in admissions
+            ):
+                raise RuntimeError("non-cache admission contains cache state")
+            return self.prefill_batch(requests)
+
+        if any(
+            admission._suffix is None or admission._match is None
+            for admission in admissions
+        ):
+            raise RuntimeError("cache admission is missing prepared state")
+
+        committed = False
+        try:
+            for admission in admissions:
+                self.record_prefix_cache_match(
+                    admission._request,
+                    admission._match,
+                )
+            suffix_tokens = self.paged_prefill_suffixes(
+                [admission._suffix for admission in admissions]
+            )
+            committed = True
+            for request in requests:
+                #prompt pages to Radix Cache
+                self.publish_prompt_prefix(request)
+            #filter out None tokens, which means the request has not completed prefill
+            token_ids = [
+                token_id for token_id in suffix_tokens
+                if token_id is not None
+            ]
+        except Exception:
+            for request in requests:
+                if committed:
+                    #release private pages and unpin radix cache node, but do not free borrowed pages
+                    self.release_request(request)
+                    request.cache_hit_tokens = 0
+                else:
+                    #req only has cache pages in preparing stage
+                    self.rollback_prefix_cache_match(request)
+            raise
+
+        prompt_tokens = sum(request.num_input_tokens for request in requests)
+        hit_tokens = sum(request.cache_hit_tokens for request in requests)
+        logger.info(
+            "Paged prefill: requests=%d prompt_tokens=%d "
+            "cache_hit_tokens=%d query_tokens=%d",
+            len(requests),
+            prompt_tokens,
+            hit_tokens,
+            prompt_tokens - hit_tokens,
+        )
+        return token_ids
+
+    def prepare_retracted_request(self, request: Request) -> None:
+        """Release committed state and fold emitted tokens into replay input."""
+        if self.mode != "paged":
+            raise RuntimeError("request retraction is supported only in paged mode")
+        replay_output = request.output_ids[request.recomputed_output_tokens :]
+        # Check before transferring pages or changing request state. This uses
+        # the same hard capacity rule as normal admission, not a reservation
+        # for the request's entire remaining generation budget.
+        self.validate_request_capacity(
+            request, num_input_tokens=request.num_input_tokens + len(replay_output)
+        )
+        self.finish_request(request)
+        request.input_ids.extend(replay_output)
+        request.recomputed_output_tokens = request.num_output_tokens
+        request.retraction_count += 1
+        request.cache_hit_tokens = 0
 
     def validate_decode_admission(self, request: Request) -> None:
         """Validate the compact-KV invariant once before batched decode.
