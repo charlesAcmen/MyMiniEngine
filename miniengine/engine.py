@@ -268,13 +268,18 @@ class Engine:
         """Delegate chat-template policy to the tokenizer adapter module."""
         return tokenize_chat_messages(self.tokenizer, messages)
 
-    def validate_request_capacity(self, request: Request) -> None:
-        """Reject a prompt that cannot fit even in an otherwise empty backend."""
+    def validate_request_capacity(
+        self, request: Request, *, num_input_tokens: int | None = None
+    ) -> None:
+        """Reject input that cannot fit in an empty backend, including projected replay."""
         if self.mode != "paged":
             return
         if self.kv_pool is None:
             raise RuntimeError("paged engine requires an initialized KV pool")
-        required_pages = self.kv_pool.pages_needed(request.num_input_tokens)
+        input_tokens = (
+            request.num_input_tokens if num_input_tokens is None else num_input_tokens
+        )
+        required_pages = self.kv_pool.pages_needed(input_tokens)
         if required_pages > self.kv_pool.num_usable:
             raise RequestTooLargeError(required_pages, self.kv_pool.num_usable)
 
