@@ -55,9 +55,36 @@ from miniengine.paged_attention import (
     require_flash_attention,
     rollback_prefill_suffix_pages,
 )
+from miniengine.radix_cache import MatchResult, RadixCache
 from miniengine.sampler import sample_batch, sample_token
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PagedPrefillAdmission:
+    """Opaque Engine-owned state for one capacity-approved paged prefill."""
+
+    _request: Request
+    _reserved_private_pages: int
+    _suffix: PrefillSuffix | None = None
+    _match: MatchResult | None = None
+
+
+@dataclass(frozen=True)
+class PrefixCacheStats:
+    """Stable observability snapshot without exposing cache or pool objects."""
+
+    total_lookups: int
+    total_query_tokens: int
+    total_hit_tokens: int
+    hit_rate: float
+    total_inserted_pages: int
+    total_evicted_pages: int
+    cached_pages: int
+    evictable_pages: int
+    free_pages: int
+    usable_pages: int
 
 
 class Engine:
